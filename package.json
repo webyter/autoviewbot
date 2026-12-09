@@ -1,7 +1,7 @@
 {
   "name": "autoviewer",
   "version": "1.0.0",
-  "description": "AutoViewer \u2014 Multi-user WhatsApp automation platform with per-user settings, QR linking, auto-status, and ChatAI.",
+  "description": "AutoViewer — Multi-user WhatsApp automation platform with per-user settings, QR linking, auto-status, and ChatAI.",
   "main": "autoviewer.js",
   "scripts": {
     "start": "node autoviewer.js",
@@ -37,5 +37,8 @@
     "pino": "^10.4.0",
     "qrcode": "^1.5.4",
     "socks-proxy-agent": "^10.1.0"
+  },
+  "overrides": {
+    "ws": "8.23.0"
   }
 }
