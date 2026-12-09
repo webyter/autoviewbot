@@ -43,7 +43,8 @@ let jidNormalizedUser = (jid) => {
 
 async function loadBaileys() {
     if (!Baileys) {
-        Baileys = await import('@whiskeysockets/baileys');
+        Baileys = await import('baileys');
+        if (typeof Baileys.makeWASocket !== 'function' && typeof Baileys.default === 'function') Baileys = { ...Baileys, makeWASocket: Baileys.default };
         if (Baileys.jidNormalizedUser) jidNormalizedUser = Baileys.jidNormalizedUser;
     }
     return Baileys;
@@ -708,19 +709,8 @@ async function start() {
         try { _recoveryCache.load(); } catch (e) { console.error('[RecoveryCache] load failed:', e.message); }
     }
 
-    // Fetch latest WA Web version to avoid 405 (client_too_old) rejection.
-    // Hard 15s cap — a hanging fetch must not stall connection startup.
-    let waVersion;
-    try {
-        const result = await Promise.race([
-            Baileys.fetchLatestWaWebVersion(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('version fetch timed out after 15s')), 15000))
-        ]);
-        waVersion = result.version;
-        console.log(`[Worker:${userId}] WA Web version: ${waVersion ? waVersion.join('.') : 'using default'}`);
-    } catch (e) {
-        console.warn(`[Worker:${userId}] Failed to fetch WA Web version, using default: ${e.message}`);
-    }
+    // Use the protocol version bundled by the supported library.
+    console.log(`[Worker:${userId}] Using bundled Baileys protocol version`);
 
     // Cancel any pending reconnect
     if (reconnectTimer) {
@@ -813,11 +803,6 @@ async function start() {
         maxRetries: 5,
         qrTimeout: 120000
     };
-    // IMPORTANT: never pass `version: undefined` — makeWASocket merges the
-    // config over DEFAULT_CONNECTION_CONFIG, so an explicit undefined wipes
-    // the default and crashes registration ("Cannot read properties of
-    // undefined (reading 'join')"), killing every session-less account.
-    if (Array.isArray(waVersion)) sockOptions.version = waVersion;
 
     const sock = makeWASocket(sockOptions);
     require('./lib/creds-presence-guard')(sock, state);

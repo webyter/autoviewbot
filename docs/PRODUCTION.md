@@ -5,7 +5,7 @@ Everything you need to run AutoViewer unattended. For day-to-day commands see
 
 ## 1. Requirements
 
-- Node.js **>= 20** (the app is tested on 20 and 22)
+- Node.js **>= 22.13** (the app is tested on 22)
 - A persistent disk for `SESSION_DIR` (WhatsApp credentials + user DB)
 - Linux with systemd (recommended) or Docker
 
@@ -235,3 +235,7 @@ code.
 ### Render login / CSRF troubleshooting
 
 Render web services automatically default to one trusted proxy hop and secure cookies. Explicit environment variables override those defaults. If the browser reports that HTTPS is not recognized, open the Render service's Environment tab, set `TRUST_PROXY=1` and `COOKIE_SECURE=true`, save and deploy. Do not disable cookie security. Use the service's HTTPS URL. Ensure persistent storage is configured before redeploying: the free tier's ephemeral filesystem can lose sessions and the user database. Do not change `SESSION_SECRET` unnecessarily.
+
+### Baileys 7.0.1 migration
+
+The `baileys` package replaces the old scoped prerelease dependency. The worker uses the library's bundled protocol version and retains the existing auth directory. On an existing Render service, set `NODE_VERSION=22` and use `npm ci --omit=dev` as the build command. Keep `SESSION_DIR` and `SESSION_SECRET` unchanged. Back up persistent data before deploying. Provider connection rejections remain subject to the existing cooldown; do not repeatedly restart or relink to bypass provider restrictions.

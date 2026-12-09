@@ -99,7 +99,7 @@ async function t(name, fn) {
         assert.ok(!('url' in ex.media), 'media intentionally has no url');
         // Baileys' downloadMediaMessage would have thrown "not a media message"
         // for this shape; downloadContentFromMessage (used by lib/media) does not.
-        const { downloadContentFromMessage } = await import('@whiskeysockets/baileys');
+        const { downloadContentFromMessage } = await import('baileys');
         assert.strictEqual(typeof downloadContentFromMessage, 'function');
     });
 

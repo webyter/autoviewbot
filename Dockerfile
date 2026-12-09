@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:20-slim
+FROM node:22-slim
 
 # procps for basic diagnostics, tini for correct PID-1 signal handling
 # (the manager must receive SIGTERM so it can stop its workers cleanly).

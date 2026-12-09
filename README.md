@@ -19,7 +19,7 @@ A lightweight multi-user WhatsApp automation platform with a web dashboard, QR l
 ## Quick Start
 
 ### Requirements
-- Node.js >= 20
+- Node.js >= 22.13
 - npm
 
 ### Installation

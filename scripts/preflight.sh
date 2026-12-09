@@ -35,11 +35,11 @@ section "Runtime"
 if command -v node >/dev/null 2>&1; then
   v="$(node -v)"
   major="${v#v}"; major="${major%%.*}"
-  if [ "$major" -ge 20 ]; then pass "node $v"; else error "node $v is too old (need >= 20)"; fi
+  if node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 13) ? 0 : 1)'; then pass "node $v"; else error "node $v is too old (need >= 22.13)"; fi
 else
   error "node is not installed"
 fi
-if [ -d node_modules/baileys ] || [ -d node_modules/@whiskeysockets/baileys ]; then
+if [ -d node_modules/baileys ]; then
   pass "dependencies installed"
 else
   error "dependencies missing — run: npm ci --omit=dev"

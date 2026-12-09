@@ -4,7 +4,7 @@ const fs = require('fs');
 const { Readable } = require('stream');
 const { needsReupload, downloadMediaToFile, downloadMediaWithReupload } = require('../lib/media');
 (async () => {
-    const b = await import('@whiskeysockets/baileys');
+    const b = await import('baileys');
     const error = Object.assign(new Error('No valid media URL or directPath present in message'), {status:400});
     assert.strictEqual(needsReupload(error, {mediaKey:Buffer.alloc(32)}), true);
     assert.strictEqual(needsReupload(error, {mediaKey:Buffer.alloc(32).toString('base64')}), true);

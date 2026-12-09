@@ -2,7 +2,7 @@
 const assert = require('assert');
 const create = require('../lib/status-content');
 (async () => {
-    const b = await import('@whiskeysockets/baileys');
+    const b = await import('baileys');
     const emitted = [], retries = [], groups = [];
     const payload = b.proto.Message.encode({ conversation: 'contact status' }).finish();
     const sock = {

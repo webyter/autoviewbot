@@ -2,8 +2,8 @@
 const assert = require('assert');
 const create = require('../lib/status-content');
 (async () => {
-    const b = await import('@whiskeysockets/baileys');
-    const { makeLibSignalRepository } = await import('../node_modules/@whiskeysockets/baileys/lib/Signal/libsignal.js');
+    const b = await import('baileys');
+    const { makeLibSignalRepository } = await import('../node_modules/baileys/lib/Signal/libsignal.js');
     const logger = { trace(){},debug(){},info(){},warn(){},error(){} };
     const auth = () => {
         const data = {};

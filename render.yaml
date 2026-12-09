@@ -6,13 +6,13 @@ services:
     runtime: node
     region: oregon
     plan: free
-    buildCommand: npm ci --omit=dev || npm install --omit=dev
+    buildCommand: npm ci --omit=dev
     startCommand: node autoviewer.js
     healthCheckPath: /health
     autoDeploy: true
     envVars:
       - key: NODE_VERSION
-        value: "20.18.0"
+        value: "22"
       - key: NODE_ENV
         value: production
       # Render serves HTTPS -> the session cookie must be secure.
