@@ -67,6 +67,10 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const error = new Error(data.error || data.message || `Request failed (${response.status})`);
     error.status = response.status;
+    const retryAfter = response.headers.get('Retry-After');
+    const seconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : 0;
+    const dateDelay = retryAfter && !seconds ? Date.parse(retryAfter) - Date.now() : 0;
+    error.retryDelay = Math.max(0, seconds, Number.isFinite(dateDelay) ? dateDelay : 0);
     throw error;
   }
   return data;
@@ -100,7 +104,7 @@ function queueAutoSave(delay = 400) {
 // Server errors are technical; say what the person can do about them.
 function friendlyError(error) {
   const status = error?.status;
-  if (status === 429) return 'Too many attempts just now. Wait a few minutes and try again.';
+  if (status === 429) return error.retryDelay ? `Please wait ${Math.ceil(error.retryDelay / 1000)} seconds before trying again.` : 'Too many attempts just now. Wait a few minutes and try again.';
   if (status === 413) return 'That request was too large.';
   if (status === 403) return error?.message && error.message !== 'Request failed (403)' ? error.message : 'You do not have access to that.';
   if (status >= 500) return 'The server had a problem. Try again in a moment.';
@@ -435,7 +439,7 @@ async function refresh() {
     }
 
     const hasPairingCode = data.status === 'pairing' && Boolean(data.pairingCode);
-    if (data.error) $('connection-note').textContent = data.error;
+    if (data.error) $('connection-note').textContent = data.retryAt > Date.now() ? `${data.error} Retry in ${Math.ceil((data.retryAt - Date.now()) / 1000)}s.` : data.error;
     if (data.status !== 'pairing') {
       $('pairing').hidden = true;
       $('pairing-code').textContent = '';
@@ -490,7 +494,7 @@ async function refresh() {
       signOut();
       return;
     }
-    nextPollAt = Date.now() + 15000;
+    nextPollAt = Date.now() + Math.max(15000, error.retryDelay || 0);
     // Announce a new polling failure once.
     const message = friendlyError(error);
     if (message !== refreshError) {

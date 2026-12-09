@@ -589,7 +589,8 @@ let retryCount = 0;
 const MAX_RETRIES = 15;
 const BASE_DELAY = 2000;
 const QR_RETRY_DELAY = 15000; // 15s between QR retries (no session yet)
-const RATE_LIMIT_DELAY = 30000; // 30s base delay for rate-limit (405)
+const { rateLimitDelay } = require('./lib/backoff');
+let rateLimitAttempts = 0;
 let hasSession = false; // set to true once we've had a successful login
 
 let starting = false;
@@ -617,6 +618,8 @@ const _reactedStatus = new Map();  // status content signature -> ts (one reacti
 const STATUS_REACT_TTL = 60 * 60 * 1000; // dedup window for one status reaction
 const antilinkWarns = new Map(); // anti-link: "jid:sender" -> strike count (1-2=warned, 3=kick)
 const aiReplyCooldown = new Map(); // cooldown key -> last reply timestamp
+const aiRepliesInFlight = new Set();
+const MAX_AI_IN_FLIGHT = 2;
 const AI_REPLY_COOLDOWN_MS = 4000;
 setInterval(() => {
     const now = Date.now();
@@ -854,18 +857,24 @@ async function start() {
             
             // Detect rate-limit (405/429) vs other errors
             const isRateLimited = statusCode === 405 || statusCode === 429;
-            if (isRateLimited) {
-                sendToParent({ type: 'ERROR', code: 405, message: 'WhatsApp rejected the connection. This may be a temporary IP block.' });
-            }
-            
             currentSocket = null;
+            if (isRateLimited) {
+                // 405 is a connection rejection, not proof of rate limiting.
+                // Treat both codes conservatively and keep existing credentials.
+                const retryAfter = lastDisconnect?.error?.output?.headers?.['retry-after'];
+                const delay = rateLimitDelay(++rateLimitAttempts, retryAfter);
+                sendToParent({ type: 'ERROR', code: statusCode, retryAt: Date.now() + delay,
+                    message: 'WhatsApp temporarily rejected the connection. Waiting before retrying.' });
+                console.log(`[Connection] Rejected (${statusCode}); retry scheduled after ${Math.ceil(delay / 1000)}s`);
+                starting = false;
+                reconnectTimer = setTimeout(start, Math.min(delay, 2147483647));
+                return;
+            }
             
             if (shouldReconnect && retryCount < MAX_RETRIES) {
                 retryCount++;
                 let base;
-                if (isRateLimited) {
-                    base = Math.min(RATE_LIMIT_DELAY * Math.pow(1.5, retryCount - 1), 120000);
-                } else if (!hasSession) {
+                if (!hasSession) {
                     // No session yet (QR not scanned) — longer delay between QR retries
                     base = Math.min(QR_RETRY_DELAY * retryCount, 60000);
                 } else {
@@ -878,19 +887,8 @@ async function start() {
                 starting = false;
                 reconnectTimer = setTimeout(start, delay);
             } else if (shouldReconnect) {
-                console.log(`Max retries (${MAX_RETRIES}) reached.${isRateLimited ? ' Rate-limit suspected. Waiting 2min before final retry...' : ' Clearing session for fresh re-link.'}`);
-                if (isRateLimited) {
-                    if (!global._rateLimitCycles) global._rateLimitCycles = 0;
-                    global._rateLimitCycles++;
-                    if (global._rateLimitCycles > 3) {
-                        console.log('Rate-limited after 3 cycles. Giving up.');
-                        sendToParent({ type: 'LOGGED_OUT' });
-                        process.exit(1);
-                    }
-                    retryCount = 0;
-                    starting = false;
-                    reconnectTimer = setTimeout(start, 120000);
-                } else if (!hasSession) {
+                console.log(`Max retries (${MAX_RETRIES}) reached; backing off without deleting credentials.`);
+                if (!hasSession) {
                     // A transient failed link does not justify deleting user data.
                     retryCount = 0;
                     starting = false;
@@ -932,7 +930,7 @@ async function start() {
             hasSession = true;
             pendingPhoneNumber = null;
             isPairingCodeRequested = false;
-            global._rateLimitCycles = 0;
+            rateLimitAttempts = 0;
             sendToParent({ type: 'STATUS', status: 'online' });
             console.log(`[Connection] Online at ${new Date().toISOString()}`);
             // Apply configured presence (none/online/typing/recording)
@@ -1689,7 +1687,9 @@ async function start() {
                     const aiCooldownKey = isGroup ? `${jid}:${m.key.participant || senderNum || ''}` : jid;
                     const nowTs = Date.now();
                     const lastTs = aiReplyCooldown.get(aiCooldownKey) || 0;
-                    if (nowTs - lastTs < AI_REPLY_COOLDOWN_MS) continue;
+                    if (nowTs - lastTs < AI_REPLY_COOLDOWN_MS || aiRepliesInFlight.has(aiCooldownKey) || aiRepliesInFlight.size >= MAX_AI_IN_FLIGHT) continue;
+                    aiReplyCooldown.set(aiCooldownKey, nowTs);
+                    aiRepliesInFlight.add(aiCooldownKey);
 
                     // 3s head start so the owner's phone notification can show
                     // before the bot reads the chat and replies
@@ -1716,7 +1716,7 @@ async function start() {
                                 groqTimeout = setTimeout(() => reject(new Error('Groq timeout')), 30000);
                             })
                         ]);
-                        if (reply) {
+                        if (reply && currentSocket === sock) {
                             const replyOpts = { text: reply };
                             if (isGroup) {
                                 // @mention with the real number — a LID participant
@@ -1731,6 +1731,7 @@ async function start() {
                     } catch (err) {
                         console.error('[AutoReply] Error:', err.message);
                     } finally {
+                        aiRepliesInFlight.delete(aiCooldownKey);
                         if (groqTimeout) clearTimeout(groqTimeout);
                         try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
                     }

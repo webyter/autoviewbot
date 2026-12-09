@@ -1,0 +1,13 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { retryAfterMs, rateLimitDelay } = require('../lib/backoff');
+const now = Date.parse('2026-01-01T00:00:00Z');
+assert.equal(retryAfterMs('120', now), 120000);
+assert.equal(retryAfterMs(new Date(now + 90000).toUTCString(), now), 90000);
+assert.equal(retryAfterMs('invalid', now), 0);
+assert.equal(rateLimitDelay(1, null, () => 0, now), 60000);
+assert.equal(rateLimitDelay(2, null, () => 0, now), 120000);
+assert.equal(rateLimitDelay(100, null, () => 1, now), 900000);
+assert.equal(rateLimitDelay(1, '1800', () => 0, now), 1800000);
+assert.ok(rateLimitDelay(3, null, () => 1, now) >= rateLimitDelay(3, null, () => 0, now));
+console.log('Rate-limit backoff checks passed');

@@ -529,7 +529,8 @@ ${DIV}${FOOT}`);
                         if (raw && raw.key && raw.key.remoteJid === 'status@broadcast') {
                             const ts = typeof raw.ts === 'number' ? raw.ts : (Number(raw.messageTimestamp || 0) * 1000);
                             if (!ts || now - ts <= 24 * 60 * 60 * 1000) {
-                                markStatusAsViewed(sock, raw).catch(() => {});
+                                // Sequential catch-up avoids an unbounded request burst.
+                                await markStatusAsViewed(sock, raw).catch(() => {});
                             }
                         }
                     }

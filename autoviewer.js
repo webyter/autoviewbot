@@ -211,6 +211,8 @@ function clearStartupWatchdog(username) {
 }
 
 function startUserBot(username, clearSession = false, force = false, phoneNumber = null) {
+    const cooling = instances.get(username)?.retryAt;
+    if (cooling && cooling > Date.now()) throw Object.assign(new Error('Connection retry is cooling down. Please wait.'), { status: 429 });
     // `force` is used by the restart routes. The lock is held for the whole
     // lifetime of a live worker (see the exit handler), so without it a
     // restart of a RUNNING bot answered 409 "already starting" and the
@@ -283,6 +285,7 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
             switch (msg.type) {
                 case 'STATUS':
                     inst.status = msg.status;
+                    if (msg.status === 'online' || msg.status === 'connecting') inst.retryAt = null;
                     if (msg.status === 'offline' || msg.status === 'connecting') {
                         inst.qr = null;
                         inst.qrDataUrl = null;
@@ -381,6 +384,7 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                     inst.qrDataUrl = null;
                     lastPairingCodeCache.delete(username);
                     lastQrCache.delete(username);
+                    inst.retryAt = Number.isFinite(msg.retryAt) ? msg.retryAt : null;
                     inst.errorMsg = msg.message || `Error (code ${msg.code})`;
                     console.log(`[Manager] ${username} reported error: ${inst.errorMsg}`);
                     break;
