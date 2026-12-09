@@ -12,7 +12,7 @@ A lightweight multi-user WhatsApp automation platform with a web dashboard, QR l
 - **Message Recovery:** Anti-delete and view-once media retrieval.
 - **AI Integration (Groq):** Smart auto-reply, persona customization, and voice note transcription.
 - **Group Management:** Anti-link protection, admin tools, kick/promote, announcements, and polls.
-- **Multi-User Dashboard:** Web panel with QR code pairing for managing individual bot instances.
+- **Multi-User Dashboard:** Web panel with QR or international phone-number pairing. A stop preserves credentials; an explicit admin unlink removes them. Pairing codes are not logged and have a local display expiration.
 
 ---
 
@@ -32,7 +32,7 @@ cp .env.example .env
 npm start
 ```
 
-Open `http://localhost:3000` in your browser. The first registered account automatically becomes the administrator.
+Open `http://localhost:3000` in your browser. The first registered account automatically becomes the administrator. Register it before exposing a new instance to the internet. For production, use HTTPS, set NODE_ENV=production, COOKIE_SECURE=true, and configure TRUST_PROXY only for a trusted reverse proxy. Keep SESSION_DIR on persistent private storage.
 
 ---
 

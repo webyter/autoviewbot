@@ -18,7 +18,7 @@ ENV TRUST_PROXY=1
 
 # Reproducible installs from the lockfile.
 COPY package*.json ./
-RUN npm ci --omit=dev --no-audit --no-fund || npm install --omit=dev --no-audit --no-fund
+RUN npm ci --omit=dev --no-audit --no-fund
 
 COPY . .
 

@@ -20,6 +20,7 @@ if (!userId) process.exit(1);
 
 let pendingPhoneNumber = process.argv[3] ? String(process.argv[3]).replace(/\D/g, '') : null;
 let isPairingCodeRequested = false;
+let pairingReadySocket = null;
 
 const SESSION_BASE = process.env.SESSION_DIR || path.join(__dirname, 'session');
 const sessionDir = path.join(SESSION_BASE, userId);
@@ -529,18 +530,20 @@ function applyPresence(sock) {
     }
 }
 async function triggerPairingCode(sock, phone) {
-    if (!sock || !phone || isPairingCodeRequested || hasSession) return;
-    if (sock.authState?.creds?.registered) return;
+    if (!sock || sock !== currentSocket || sock !== pairingReadySocket || !phone ||
+        phone !== pendingPhoneNumber || isPairingCodeRequested || hasSession ||
+        sock.authState?.creds?.registered) return;
     isPairingCodeRequested = true;
     try {
-        console.log(`[Worker:${userId}] Requesting pairing code for +${phone}...`);
         const code = await sock.requestPairingCode(phone);
+        if (currentSocket !== sock || pendingPhoneNumber !== phone || hasSession) return;
         sendToParent({ type: 'PAIRING_CODE', code, phone });
-        console.log(`[Worker:${userId}] Pairing code generated: ${code}`);
+        console.log(`[Worker:${userId}] Pairing code generated`);
     } catch (e) {
+        if (currentSocket !== sock || pendingPhoneNumber !== phone) return;
         isPairingCodeRequested = false;
-        console.error(`[Worker:${userId}] Failed to request pairing code:`, e.message);
-        sendToParent({ type: 'ERROR', code: 500, message: `Pairing code request failed: ${e.message}` });
+        console.error(`[Worker:${userId}] Pairing code request failed`);
+        sendToParent({ type: 'ERROR', code: 500, message: 'Could not generate pairing code. Retry in a moment.' });
     }
 }
 
@@ -564,17 +567,8 @@ process.on('message', async (msg) => {
         return;
     }
     if (msg.type === 'REQUEST_PAIRING_CODE') {
-        const phone = String(msg.phoneNumber || '').replace(/\D/g, '');
-        if (phone) {
-            pendingPhoneNumber = phone;
-            isPairingCodeRequested = false;
-            if (currentSocket && !hasSession && !currentSocket.authState?.creds?.registered) {
-                await triggerPairingCode(currentSocket, phone);
-            }
-        } else {
-            pendingPhoneNumber = null;
-            isPairingCodeRequested = false;
-        }
+        // A new pairing attempt requires a fresh worker, not mutation of an
+        // in-flight WhatsApp registration on the current socket.
         return;
     }
     if (msg.type !== 'SETTINGS' || !msg.settings || typeof msg.settings !== 'object') return;
@@ -741,7 +735,9 @@ async function start() {
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
 
     // Detect if we have an existing session (previously logged in)
-    hasSession = hasSession || !!state.creds?.me?.id;
+    hasSession = state.creds?.registered === true;
+    pairingReadySocket = null;
+    isPairingCodeRequested = false;
 
     const sockOptions = {
         // Keep receive/decryption failures visible; a live socket alone does
@@ -798,24 +794,34 @@ async function start() {
         console.log('[Connection] Offline queue completed');
     });
 
+    let credentialWrites = Promise.resolve();
     sock.ev.on('creds.update', () => {
-        try { saveCreds(); } catch (e) { console.error('Failed to save creds:', e.message); }
+        credentialWrites = credentialWrites.then(() => saveCreds()).catch(e => {
+            console.error('Failed to save credentials:', e.message);
+            sendToParent({ type: 'ERROR', code: 500, message: 'Could not save WhatsApp credentials. Check disk permissions and space.' });
+        });
     });
 
     sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
 
+        if (currentSocket !== sock) return;
         if (qr) {
-            sendToParent({ type: 'QR', qr });
+            pairingReadySocket = sock;
             if (pendingPhoneNumber && !hasSession && !sock.authState?.creds?.registered) {
-                triggerPairingCode(sock, pendingPhoneNumber);
+                void triggerPairingCode(sock, pendingPhoneNumber);
+            } else {
+                sendToParent({ type: 'QR', qr });
             }
         } else if (connection === 'connecting') {
             sendToParent({ type: 'STATUS', status: 'connecting' });
         }
 
         if (connection === 'close') {
+            pairingReadySocket = null;
             isPairingCodeRequested = false;
+            await credentialWrites;
+            if (currentSocket !== sock) return;
             clearTimeout(startingTimer);
             startingTimer = null;
             clearPresence();
@@ -867,18 +873,10 @@ async function start() {
                     starting = false;
                     reconnectTimer = setTimeout(start, 120000);
                 } else if (!hasSession) {
-                    // Only wipe the session when there was never a valid
-                    // login — a long outage with a valid session must NOT
-                    // force the owner to re-link.
-                    try {
-                        const files = fs.readdirSync(sessionDir);
-                        for (const f of files) {
-                            fs.rmSync(path.join(sessionDir, f), { recursive: true, force: true });
-                        }
-                    } catch (e) {
-                        console.error('Failed to clear session:', e.message);
-                    }
-                    process.exit(1);
+                    // A transient failed link does not justify deleting user data.
+                    retryCount = 0;
+                    starting = false;
+                    reconnectTimer = setTimeout(start, 60000);
                 } else {
                     // Transient server/network close with a VALID session
                     // (428 "in favor of incoming prekey bundle" / 408 from a
@@ -906,6 +904,9 @@ async function start() {
                 process.exit(0);
             }
         } else if (connection === 'open') {
+            await credentialWrites;
+            if (currentSocket !== sock) return;
+            pairingReadySocket = null;
             clearTimeout(startingTimer);
             startingTimer = null;
             starting = false;

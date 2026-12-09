@@ -210,6 +210,13 @@ function csrf(res) {
         check('GET /register.html served directly', r.status === 200 && /<!doctype html>/i.test(r.body));
 
         // 12. Pairing code validation and connection
+        for (const phoneNumber of ['0550001122', 'letters', 233550001122]) {
+            const bad = await request('POST', '/api/session/connect', {
+                headers: { 'Content-Type': 'application/json', 'Cookie': loggedInCookie, 'X-CSRF-Token': loggedInToken },
+                body: { phoneNumber }
+            });
+            check('POST /api/session/connect rejects malformed phone', bad.status === 400);
+        }
         r = await request('POST', '/api/session/connect', {
             headers: { 'Content-Type': 'application/json', 'Cookie': loggedInCookie, 'X-CSRF-Token': loggedInToken },
             body: { phoneNumber: '123' }

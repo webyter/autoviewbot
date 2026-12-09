@@ -155,7 +155,11 @@ function setStatus(status = 'unknown') {
   $('status-label').textContent = normalized.replaceAll('-', ' ');
   $('connection-title').textContent = connected
     ? 'Your WhatsApp is linked.'
-    : normalized === 'pairing'
+    : normalized === 'pairing-expired'
+      ? 'Pairing expired. Request a new code.'
+      : normalized === 'error'
+        ? 'Connection failed.'
+        : normalized === 'pairing'
       ? 'Waiting for pairing…'
       : pending
         ? 'Connecting…'
@@ -185,7 +189,7 @@ function setStatus(status = 'unknown') {
   $('disconnect').disabled = !canDisconnect;
   if ($('disconnect-hint')) {
     $('disconnect-hint').textContent = connected
-      ? 'Unlink this WhatsApp account from Autoviewer.'
+      ? 'Stop this bot. Your WhatsApp link is preserved for reconnecting.'
       : canDisconnect
         ? 'Stop the current connection attempt or pairing session.'
         : 'No active WhatsApp session.';
@@ -416,10 +420,17 @@ async function refresh() {
       return;
     }
 
-    const hasPairingCode = data.status !== 'connected' && Boolean(data.pairingCode);
+    const hasPairingCode = data.status === 'pairing' && Boolean(data.pairingCode);
+    if (data.error) $('connection-note').textContent = data.error;
+    if (data.status !== 'pairing') {
+      $('pairing').hidden = true;
+      $('pairing-code').textContent = '';
+      if ($('copy-pairing')) $('copy-pairing').dataset.code = '';
+    }
 
     if (hasPairingCode) {
-      showPairingPanel(data.pairingCode, 'Enter this code in WhatsApp → Linked devices → Link with phone number.');
+      const seconds = Math.max(0, Math.ceil((data.pairingExpiresAt - Date.now()) / 1000));
+      showPairingPanel(data.pairingCode, `Enter this code in WhatsApp → Linked devices → Link with phone number. Refresh in ${seconds}s if not linked.`);
       $('pairing').hidden = false;
       const formatted = (data.pairingCode.length === 8 && !data.pairingCode.includes('-'))
         ? `${data.pairingCode.slice(0, 4)}-${data.pairingCode.slice(4)}`
@@ -429,7 +440,7 @@ async function refresh() {
     } else if (pairingMode) {
       $('pairing').hidden = true;
       // Keep showing pairing panel while waiting for code in pairing/connecting states.
-      if (data.status === 'qr') {
+      if (['qr', 'error', 'pairing-expired'].includes(data.status)) {
         hidePairingPanel();
       } else if (['connecting', 'pairing', 'reconnecting'].includes(data.status)) {
         showPairingPanel('', data.status === 'pairing' ? 'Waiting for pairing code…' : 'Requesting pairing code…');

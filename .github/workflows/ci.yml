@@ -18,9 +18,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-      # npm ci once the lockfile is regenerated (see lockfile job); until then
-      # npm install re-resolves, matching what the Dockerfile already does.
-      - run: npm install --no-audit --no-fund
+      # Reproducible test installs from the committed lockfile.
+      - run: npm ci --no-audit --no-fund
       # Full suite: HTTP smoke tests, media/download regressions, feature
       # modules, worker boot check, rendered-page script checks, keep-alive and
       # the Render blueprint generator.

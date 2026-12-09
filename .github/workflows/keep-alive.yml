@@ -31,8 +31,8 @@ jobs:
           SELF_URL: ${{ secrets.SELF_URL }}
         run: |
           if [ -z "$SELF_URL" ]; then
-            echo "SELF_URL secret is not set — nothing to ping."
-            exit 0
+            echo "::error::SELF_URL secret is not configured."
+            exit 1
           fi
           url="${SELF_URL%/}/health"
           echo "Pinging $url"
@@ -40,5 +40,5 @@ jobs:
           echo "HTTP $code"
           if [ "$code" != "200" ]; then
             echo "::warning::Service did not answer 200 (got $code) — it may be asleep or booting."
-            exit 0
+            exit 1
           fi

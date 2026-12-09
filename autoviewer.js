@@ -96,7 +96,7 @@ app.use((req, res, next) => {
 // Directly-exposed VPS deployments must not trust X-Forwarded-For (a client
 // could spoof it to dodge the per-IP rate limits). PaaS/reverse-proxy setups
 // keep the previous behavior unless TRUST_PROXY=0 is set.
-app.set('trust proxy', process.env.TRUST_PROXY === '0' ? false : 1);
+app.set('trust proxy', /^[1-9]\d*$/.test(process.env.TRUST_PROXY || '') ? Number(process.env.TRUST_PROXY) : false);
 const loginLimiter = rateLimit({ windowMs: 15*60*1000, max: 20, message: 'Too many login attempts, try later', standardHeaders: true, legacyHeaders: false });
 const registerLimiter = rateLimit({ windowMs: 60*60*1000, max: 10, message: 'Too many registrations, try later', standardHeaders: true, legacyHeaders: false });
 // The dashboard and the admin panel poll status every 4s (15/min per open tab),
@@ -225,8 +225,16 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
         return 'capacity';
     }
 
+    const accounts = loadDB();
+    if (!Object.hasOwn(accounts, username)) throw Object.assign(new Error('Unknown account'), { status: 404 });
+    const account = accounts[username];
+    if (!account.isAdmin && account.rentalExpiresAt && Date.now() >= account.rentalExpiresAt) {
+        throw Object.assign(new Error('Rental expired'), { status: 403 });
+    }
     clearPendingRestart(username);
     clearStartupWatchdog(username);
+    lastQrCache.delete(username);
+    lastPairingCodeCache.delete(username);
 
     // Properly clean up any stale instance before starting
     if (instances.has(username)) {
@@ -275,7 +283,16 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
             switch (msg.type) {
                 case 'STATUS':
                     inst.status = msg.status;
+                    if (msg.status === 'offline' || msg.status === 'connecting') {
+                        inst.qr = null;
+                        inst.qrDataUrl = null;
+                        inst.pairingCode = null;
+                        lastQrCache.delete(username);
+                        lastPairingCodeCache.delete(username);
+                        if (msg.status === 'connecting') inst.errorMsg = null;
+                    }
                     if (msg.status === 'online') {
+                        inst.phoneNumber = null;
                         inst.qr = null;
                         inst.qrDataUrl = null;
                         inst.pairingCode = null;
@@ -287,12 +304,16 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                     }
                     break;
                 case 'PAIRING_CODE':
+                    if (!inst.phoneNumber || inst.phoneNumber !== msg.phone || inst.status === 'online') break;
                     inst.status = 'pairing';
+                    inst.errorMsg = null;
                     inst.pairingCode = msg.code;
-                    lastPairingCodeCache.set(username, { code: msg.code, phone: msg.phone, ts: Date.now() });
-                    console.log(`[Manager] Pairing code received for ${username}: ${msg.code}`);
+                    lastPairingCodeCache.set(username, { code: msg.code, phone: msg.phone, ts: Date.now(), worker: child });
+                    console.log(`[Manager] Pairing code received for ${username}`);
                     break;
                 case 'QR':
+                    if (inst.phoneNumber || inst.status === 'online') break;
+                    inst.errorMsg = null;
                     inst.status = 'connecting';
                     inst.qr = msg.qr;
                     lastQrCache.set(username, { qr: msg.qr, qrDataUrl: null });
@@ -350,6 +371,11 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                     break;
                 case 'ERROR':
                     inst.status = 'error';
+                    inst.pairingCode = null;
+                    inst.qr = null;
+                    inst.qrDataUrl = null;
+                    lastPairingCodeCache.delete(username);
+                    lastQrCache.delete(username);
                     inst.errorMsg = msg.message || `Error (code ${msg.code})`;
                     console.log(`[Manager] ${username} reported error: ${inst.errorMsg}`);
                     break;
@@ -394,6 +420,9 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
             console.log(`[Manager] Worker for ${username} exited (pid ${child.pid}, code ${code}, signal ${signal}). Active: ${instances.size - (instances.get(username)?.child === child ? 1 : 0)}/${MAX_INSTANCES}`);
             const isCurrent = instances.get(username)?.child === child;
             if (isCurrent) {
+                const restartPhone = instances.get(username)?.phoneNumber || null;
+                lastQrCache.delete(username);
+                lastPairingCodeCache.delete(username);
                 // (audit L9) the starting lock spans the worker's lifetime —
                 // only the CURRENT worker's exit may release it. A forced
                 // restart kills the old child and forks a new one, and the
@@ -460,7 +489,7 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                         }
                         if (db2[username]?.running) {
                             let started;
-                            try { started = startUserBot(username, clearSession); }
+                            try { started = startUserBot(username, clearSession, false, restartPhone); }
                             catch (err) {
                                 // fork() can throw (EMFILE/EAGAIN); a throw in a
                                 // timer callback would take down the manager and
@@ -507,7 +536,8 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
 
         instances.set(username, {
             child,
-            status: phoneNumber ? "pairing" : "starting",
+            status: "starting",
+            pairingStartedAt: phoneNumber ? Date.now() : null,
             qr: null,
             qrDataUrl: null,
             pairingCode: null,
@@ -544,7 +574,7 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                     // connect (network/WA version fetch). Session is only cleared
                     // by the crash-loop logic in the exit handler.
                     let started;
-                    try { started = startUserBot(username, false); }
+                    try { started = startUserBot(username, false, false, inst.phoneNumber); }
                     catch (err) {
                         console.error(`[Manager] Watchdog restart of ${username} failed:`, err.message);
                         dbTransaction((db) => { if (db[username]) db[username].running = false; });
@@ -851,7 +881,7 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
     // Repeated form fields arrive as arrays — reject them instead of letting
     // .trim() throw a TypeError (500).
     if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) return res.status(400).json({ error: 'Username and password are required.' });
-    if (password.length < 6 || password.length > 100) return res.status(400).json({ error: 'Password must be 6-100 characters.' });
+    if (password.length < 6 || Buffer.byteLength(password, 'utf8') > 72) return res.status(400).json({ error: 'Password must be at least 6 characters and at most 72 UTF-8 bytes.' });
 
     // Invite-only registration: valid codes are INVITE_CODE env entries plus
     // admin-managed codes stored in the invite store (single-use/expiry aware).
@@ -1231,7 +1261,7 @@ app.post('/api/refresh-qr', writeLimiter, requireUser, ah(async (req, res) => {
         return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     }
     clearPendingRestart(username);
-    const started = startUserBot(username, true, true);
+    const started = startUserBot(username, false, true);
     if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
     if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     const saved = await dbTransaction((db) => {
