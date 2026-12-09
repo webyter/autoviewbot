@@ -2,14 +2,15 @@
 // version's bot_worker.js and extended since. Commands: .menu .ping .alive
 // .settings .chatai .persona .allow .block .admin .autostatus .statusreact
 // .antidelete .antideletestatus .antilink .groupadmin .save .vv .clear
-// (.kick/.promote/.demote/.mute/.unmute/.tagall are also implemented here as
-// the fallback when the worker's own group-admin block falls through.)
+// All group commands are dispatched through lib/group-commands.js.
 //
 // Adapter: the original closes over worker module state; here it's injected.
 // GitHub settings keys are translated to the VPS schema via a Proxy
 // (chatai→autoreply, antidelete→antideleteMsg).
 
-const { phoneNumber, samePhone, participantSucceeded } = require('./lib/command-access');
+const { phoneNumber, samePhone } = require('./lib/command-access');
+const { parseCommand, validPrefix, parseEmojis, GROUP_COMMANDS } = require('./lib/command-parser');
+const groupCommand = require('./lib/group-commands');
 
 module.exports = function makeHandleOwnerCommand(deps) {
     const { sendToParent, loadBaileys, getCurrentSocket, getProto, getStatusStore, getMsgStore, getOwnerJid, clearHistory, historyKey, markStatusAsViewed } = deps;
@@ -123,33 +124,6 @@ async function mentionJidFor(sock, chatJid, rawJid, m) {
         }
     } catch { /* fall through */ }
     return j;
-}
-
-// Group admin checks (sender + bot itself).
-async function isGroupAdmin(sock, jid, m) {
-    try {
-        const { jidNormalizedUser } = await loadBaileys();
-        const sender = m.key?.participant;
-        if (!sender || !jid.endsWith('@g.us')) return false;
-        const meta = await sock.groupMetadata(jid);
-        const p = (meta?.participants || []).find(pt => [pt.id, pt.lid, pt.phoneNumber].filter(Boolean).some(id => jidNormalizedUser(id) === jidNormalizedUser(sender)));
-        return !!(p && (p.admin === 'admin' || p.admin === 'superadmin' || p.isSuperAdmin));
-    } catch { return false; }
-}
-async function botIsGroupAdmin(sock, jid) {
-    try {
-        const meta = await sock.groupMetadata(jid);
-        // The bot's own jid is often a LID — match both the PN id and the
-        // roster's lid entry before concluding it's not an admin.
-        const { jidNormalizedUser } = await loadBaileys();
-        const myIds = [sock.user?.id, sock.user?.lid].filter(Boolean).map(jidNormalizedUser);
-        const isAdmin = (meta?.participants || []).some(pt =>
-            [pt.id, pt.lid].filter(Boolean).some(jid2 =>
-                myIds.includes(jidNormalizedUser(jid2))
-            ) && (pt.admin === 'admin' || pt.admin === 'superadmin' || pt.isSuperAdmin)
-        );
-        return !!isAdmin;
-    } catch { return false; }
 }
 
 // Shared forward helper (lib/forward.js) — Baileys rc14 reads `forward`
@@ -269,10 +243,10 @@ _Mode + admin list always stay locked to your phone._
 ⠿ \`.antilink on/off\` — delete ALL links
 ⠿ \`.admin add/del/list <number>\`
 ⠿ \`.kick/.promote/.demote @user\`
-⠿ \`.mute/.unmute\` · \`.tagall\`
+⠿ \`.mute/.unmute\` · \`.invite\` · \`.add <number>\`
 ⠿ \`.requests/.approve/.reject\` — join requests
 ⠿ \`.ephemeral 24h/7d/off\` · \`.joinmode on/off\`
-⠿ \`.addmode on/off\` · \`.desc <text>\` · \`.revoke\` · \`.rules\`
+⠿ \`.addmode on/off\` · \`.desc <text>\` · \`.revoke\` · \`.rules\` · \`.leave confirm\`
 _Listed admins run commands. Group
 actions need my admin rights._
 
@@ -288,7 +262,7 @@ actions need my admin rights._
 📥 *${fb('Status')}*
 ⠿ \`.save\` — save a status
 ⠿ \`.media\` — save any photo/video/document
-⠿ \`.vv\` — reveal view-once media
+⠿ \`.vv\` — linked-device media availability (owner only)
 _Status: reply to it, or send alone for the latest. View-once: reply to the message — groups see it in the group, DMs come to you. Use \`.antivv on\` to auto-reveal incoming view-once to your chat._
 ${DIV}${FOOT}`;
 async function handleOwnerCommand(sock, body, m, jid) {
@@ -301,14 +275,19 @@ async function handleOwnerCommand(sock, body, m, jid) {
         try { await sock.sendMessage(jid, { text }, { quoted: m }); }
         catch (e) { console.error('[Cmd] reply error:', e.message); }
     };
-    const pfx = userSettings.commandPrefix || '.';
-    const bodyClean = body.startsWith(pfx) ? body.slice(pfx.length) : (body.startsWith('.') ? body.slice(1) : body);
-    const parts = bodyClean.trim().split(/\s+/).filter(Boolean);
-    const cmd = (parts.shift() || '').toLowerCase();
-    const apply = (changes, okMsg) => {
+    const parsed = parseCommand(body, userSettings.commandPrefix);
+    if (!parsed) return;
+    const { cmd, parts, bodyClean, prefix } = parsed;
+    const apply = async (changes, okMsg) => {
+        if (typeof deps.persistSettings === 'function') {
+            const saved = await deps.persistSettings(changes);
+            if (!saved) { await reply('Could not save settings. Please try again.'); return false; }
+        } else {
+            sendToParent({ type: 'UPDATE_SETTINGS', changes });
+        }
         for (const [k, v] of Object.entries(changes)) userSettings[k] = v;
-        sendToParent({ type: 'UPDATE_SETTINGS', changes });
-        reply(okMsg);
+        await reply(okMsg);
+        return true;
     };
     // Real round-trip latency: protocol ping on the live socket, 3s cap.
     const socketLatency = async () => {
@@ -333,53 +312,21 @@ async function handleOwnerCommand(sock, body, m, jid) {
         });
     };
 
-    const isOwner = !!m.key.fromMe;
-    const isGroup = jid.endsWith('@g.us');
-    const senderNum = await senderNumber(m, jid);
+    const isOwner = m.key.fromMe === true;
+    if (GROUP_COMMANDS.has(cmd)) {
+        return groupCommand({ sock, jid, m, cmd, parts, prefix, enabled: userSettings.groupAdmin === true, normalize: jidNormalizedUser, reply });
+    }
+    const senderNum = isOwner ? '' : await senderNumber(m, jid);
     const adminList = Array.isArray(userSettings.admins) ? userSettings.admins : [];
     const listedAdmin = !isOwner && adminList.some(n => numMatch(senderNum, n));
-    // .mode public: anyone may run commands. But some commands must NEVER
-    // open up: .admin/.mode (owner-only, no exceptions), anything that
-    // mutates a PERSISTED setting, and anything that reveals the bot's
-    // saved data. Public mode opens read-only commands (.menu/.ping/.alive/
-    // .settings), the speaker-local .clear, .save/.vv, and the already
-    // admin-gated moderation commands — never the feature toggles. Without
-    // this a stranger could flip .chatai/.antidelete/.autostatus off (or
-    // .antilink/.groupadmin on) for the whole account from any group.
     const OWNER_ONLY_CMDS = new Set(['admin', 'mode', 'prefix', 'commandprefix', 'save', 'media', 'vv']);
     if (!isOwner && OWNER_ONLY_CMDS.has(cmd)) return;
-    const PRIVATE_CMDS = new Set(['settings', 'setting', 'alive', 'viewstatus', 'viewstatuses', 'readstatus']);
-    const PERSIST_CMDS = new Set(['allow', 'block', 'persona', 'chatai', 'autoreply', 'autostatus', 'statusreact', 'antidelete', 'antideletestatus', 'antitag', 'antitagstatus', 'antivv', 'avv', 'antilink', 'groupadmin', 'groupai', 'groupchatai', 'voicenotes', 'vn', 'prefix', 'commandprefix', 'presence', 'ghost', 'anticall', 'emojis', 'reactemojis']);
-    const publicMode = !isOwner && userSettings.mode === 'public' && !OWNER_ONLY_CMDS.has(cmd) && !PERSIST_CMDS.has(cmd) && !PRIVATE_CMDS.has(cmd);
-    // Group admins (not in the list) may only use group moderation commands.
-    const MOD_CMDS = new Set(['kick', 'promote', 'demote', 'mute', 'unmute', 'tagall']);
-    if (MOD_CMDS.has(cmd)) {
-        if (userSettings.groupAdmin === false && !isOwner) {
-            return;
-        }
-        // Moderation always needs group-admin rights from the SENDER (the
-        // linked phone excepted). Public mode used to open .kick/.mute to
-        // anyone in the group, since it bypasses the auth gate below.
-        if (!isOwner && !(await isGroupAdmin(sock, jid, m))) {
-            return;
-        }
-    }
-    if (!isOwner && !listedAdmin && !publicMode) {
-        const canMod = isGroup && MOD_CMDS.has(cmd) && await isGroupAdmin(sock, jid, m);
-        if (!canMod) {
-            // Unauthorized commands are ignored silently everywhere —
-            // the bot never reveals itself or its command list to randos.
-            return;
-        }
-    }
-    // The admin list itself is owner-only, no exceptions.
-    if (!isOwner && cmd === 'admin') {
-        return;
-    }
+    const PUBLIC_CMDS = new Set(['menu','ping','clear','reset','new','flip','roll','pick','8ball','love','joke','quote','poll']);
+    if (!isOwner && !listedAdmin && !(userSettings.mode === 'public' && PUBLIC_CMDS.has(cmd))) return;
 
     switch (cmd) {
         case 'menu':
-            await reply(MENU_TEXT);
+            await reply(MENU_TEXT.replace(/`\./g, '`' + (userSettings.commandPrefix || '.')));
             break;
 
         case 'ping': {
@@ -512,12 +459,12 @@ ${DIV}${FOOT}`);
 ${DIV}
 Usage: \`.${cmd} on\` or \`.${cmd} off\`
 ${DIV}${FOOT}`);
-            apply({ [settingKey]: v === 'on' },
+            const saved = await apply({ [settingKey]: v === 'on' },
 `${v === 'on' ? '✅' : '⛔'} *${fb(label)} ${fb(v.toUpperCase())}*
 ${DIV}
 Done. ${v === 'on' ? 'Feature enabled.' : 'Feature disabled.'}
 ${DIV}${FOOT}`);
-            if (cmd === 'autostatus' && v === 'on' && typeof markStatusAsViewed === 'function') {
+            if (saved && cmd === 'autostatus' && v === 'on' && typeof markStatusAsViewed === 'function') {
                 const sock = getCurrentSocket();
                 const store = getStatusStore();
                 if (sock && store) {
@@ -579,7 +526,7 @@ _${fb('WARN')}: public mode lets strangers run
 commands in any chat I'm in. .admin and
 .mode stay locked to your phone._
 ${DIV}${FOOT}`);
-            apply({ mode: v === 'public' ? 'public' : 'self' },
+            await apply({ mode: v === 'public' ? 'public' : 'self' },
 `*👑 ${fb('ACCESS MODE')} — ${fb(v.toUpperCase())}*
 ${DIV}
 ${v === 'public' ? 'Anyone can use commands now.' : 'Only you + listed admins can use commands.'}
@@ -601,8 +548,9 @@ Current: ${cur}
 Usage: \`.statusreact emojis ❤️ 🔥 👏 😍\`
 ${DIV}${FOOT}`);
                 }
-                const emojis = emoList.split(/[\s,]+/).filter(Boolean);
-                apply({ reactEmojis: emojis },
+                const emojis = parseEmojis(emoList);
+                if (!emojis) return reply('Use 1–10 valid emojis separated by spaces.');
+                await apply({ reactEmojis: emojis },
 `✅ *${fb('REACT EMOJIS UPDATED')}*
 ${DIV}
 Reactions set to: ${emojis.join(' ')}
@@ -615,7 +563,7 @@ ${DIV}
 Usage: \`.statusreact on\` or \`.statusreact off\`
 or \`.statusreact emojis ❤️ 🖤 💚\`
 ${DIV}${FOOT}`);
-            apply({ statusReact: v === 'on' },
+            await apply({ statusReact: v === 'on' },
 `${v === 'on' ? '✅' : '⛔'} *${fb('STATUS REACT')} ${fb(v.toUpperCase())}*
 ${DIV}
 Done. ${v === 'on' ? 'Reactions enabled.' : 'Reactions disabled.'}
@@ -635,8 +583,9 @@ Current: ${cur}
 Usage: \`.emojis ❤️ 🔥 👏 😍\`
 ${DIV}${FOOT}`);
             }
-            const emojis = emoList.split(/[\s,]+/).filter(Boolean);
-            apply({ reactEmojis: emojis },
+            const emojis = parseEmojis(emoList);
+                if (!emojis) return reply('Use 1–10 valid emojis separated by spaces.');
+            await apply({ reactEmojis: emojis },
 `✅ *${fb('REACT EMOJIS UPDATED')}*
 ${DIV}
 Reactions set to: ${emojis.join(' ')}
@@ -648,13 +597,13 @@ ${DIV}${FOOT}`);
         case 'prefix': {
             if (!isOwner) return;
             const newPfx = (parts[0] || '').trim();
-            if (newPfx && !/^[!#$%&*+,.\/:;=?@^_~|\-]{1,3}$/.test(newPfx)) return reply('Use 1–3 punctuation characters as the command prefix.');
+            if (newPfx && !validPrefix(newPfx)) return reply('Use 1–3 punctuation characters as the command prefix.');
             if (!newPfx) return reply(
 `⚙️ *${fb('COMMAND PREFIX')}* is \`${userSettings.commandPrefix || '.'}\`
 ${DIV}
 Usage: \`.prefix <prefix>\` (e.g. \`.prefix !\` or \`.prefix .\`)
 ${DIV}${FOOT}`);
-            apply({ commandPrefix: newPfx },
+            await apply({ commandPrefix: newPfx },
 `✅ *${fb('COMMAND PREFIX')} UPDATED*
 ${DIV}
 Prefix set to \`${newPfx}\`. You can now run commands starting with \`${newPfx}\`.
@@ -680,7 +629,7 @@ ${DIV}${FOOT}`);
 ${DIV}
 Usage: \`.${cmd} on\` or \`.${cmd} off\`
 ${DIV}${FOOT}`);
-            apply({ [settingKey]: v === 'on' },
+            await apply({ [settingKey]: v === 'on' },
 `${v === 'on' ? '✅' : '⛔'} *${fb(label)} ${fb(v.toUpperCase())}*
 ${DIV}
 Done. ${v === 'on' ? 'Feature enabled.' : 'Feature disabled.'}
@@ -696,7 +645,7 @@ ${DIV}
 Usage: \`.ghost on\` (invisible) or \`.ghost off\` (natural presence)
 ${DIV}${FOOT}`);
             const newPresence = v === 'on' ? 'off' : 'auto';
-            apply({ presence: newPresence },
+            await apply({ presence: newPresence },
 `👻 *${fb('GHOST MODE')} ${fb(v.toUpperCase())}*
 ${DIV}
 ${v === 'on' ? 'Ghost mode enabled (invisible presence).' : 'Ghost mode disabled (natural presence).'}
@@ -717,7 +666,7 @@ Usage: \`.presence <auto|online|typing|recording|off>\`
 • \`recording\` — always recording
 • \`off\` — ghost mode (invisible)
 ${DIV}${FOOT}`);
-            apply({ presence: v },
+            await apply({ presence: v },
 `✅ *${fb('PRESENCE UPDATED')}*
 ${DIV}
 Presence set to \`${v}\`.
@@ -739,7 +688,7 @@ Send a full number (min 7 digits).
 _Example: \`.${cmd} add 233201234567\`_
 ${DIV}${FOOT}`);
                 if (!list.some(n => numMatch(n, num))) list.push(num);
-                apply({ [cmd]: list },
+                await apply({ [cmd]: list },
 `*➕ ${head}*
 ${DIV}
 \`+${num}\` added.
@@ -758,7 +707,7 @@ ${DIV}${FOOT}`);
 ${DIV}
 \`+${num}\` isn't on the list.
 ${DIV}${FOOT}`);
-                apply({ [cmd]: next },
+                await apply({ [cmd]: next },
 `*➖ ${head}*
 ${DIV}
 \`+${num}\` removed.
@@ -788,7 +737,7 @@ Set:  \`.persona <text>\`
 Reset:  \`.persona clear\`
 _Max 300 characters._
 ${DIV}${FOOT}`);
-            if (text.toLowerCase() === 'clear') return apply({ persona: '' },
+            if (text.toLowerCase() === 'clear') return await apply({ persona: '' },
 `*🎭 ${fb('PERSONA')}*
 ${DIV}
 Reset to default ✅
@@ -799,7 +748,7 @@ ${DIV}
 Too long — 300 characters max.
 _Yours: ${text.length}._
 ${DIV}${FOOT}`);
-            apply({ persona: text },
+            await apply({ persona: text },
 `*🎭 ${fb('PERSONA SET')}* ✅
 ${DIV}
 ❝ ${text} ❞
@@ -1090,6 +1039,7 @@ ${DIV}
 \`.poll question | option 1 | option 2\`
 ${DIV}${FOOT}`);
             const [question, ...options] = segs;
+            if (question.length > 200 || options.length > 12 || options.some(o => o.length > 100) || new Set(options.map(o => o.toLowerCase())).size !== options.length) return reply('Use a question up to 200 characters and 2–12 distinct choices up to 100 characters each.');
             try {
                 await sock.sendMessage(jid, {
                     poll: { name: question.slice(0, 200), values: options.slice(0, 12).map(o => o.slice(0, 100)), selectableCount: 1 }
@@ -1137,7 +1087,7 @@ ${DIV}${FOOT}`);
                 ? (list.some(n => numMatch(n, num)) ? list : [...list, num])
                 : list.filter(n => !numMatch(n, num));
             if (next.length !== list.length) {
-                apply({ admins: next },
+                await apply({ admins: next },
 `*👑 ${fb(action === 'add' ? 'ADMIN ADDED' : 'ADMIN REMOVED')}*
 ${DIV}
 \`+${num}\` — ${action === 'add' ? 'can now use' : 'removed from'} commands.
@@ -1147,85 +1097,6 @@ ${DIV}${FOOT}`);
             } else {
                 await reply(action === 'add' ? 'That number is already an administrator.' : 'That number is not on the administrator list.');
             }
-            break;
-        }
-
-        case 'kick':
-        case 'promote':
-        case 'demote': {
-            if (!(await botIsGroupAdmin(sock, jid))) {
-                // silent
-                break;
-            }
-            const ctxInfo = m.message?.extendedTextMessage?.contextInfo;
-            let targetJids = (ctxInfo?.mentionedJid || []).filter(Boolean);
-            if (!targetJids.length && ctxInfo?.participant) targetJids = [ctxInfo.participant];
-            for (const a of parts) {
-                const d = a.replace(/\D/g, '');
-                if (d.length >= 7) {
-                    const candidateJid = `${d}@s.whatsapp.net`;
-                    if (!targetJids.some(j => j.split('@')[0] === d)) targetJids.push(candidateJid);
-                }
-            }
-            targetJids = targetJids.map(j => j.includes('@') ? j : `${j}@s.whatsapp.net`);
-            if (!targetJids.length) {
-                await reply(
-`*${fb(cmd.toUpperCase())}*
-${DIV}
-Tag someone, reply to their message,
-or type the number.
-_Example: \`.${cmd} @user\`_
-${DIV}${FOOT}`);
-                break;
-            }
-            try {
-                const meta = await sock.groupMetadata(jid).catch(() => null);
-                const resolvedTargets = meta ? targetJids.map(t => {
-                    const n = (t || '').split('@')[0];
-                    const p = meta.participants.find(pp => (pp.id || '').split('@')[0] === n || (pp.lid || '').split('@')[0] === n);
-                    return p?.id || t;
-                }) : targetJids;
-                const result = await sock.groupParticipantsUpdate(jid, resolvedTargets, cmd === 'kick' ? 'remove' : cmd);
-                if (!participantSucceeded(result, resolvedTargets.length)) return reply('WhatsApp did not confirm all requested member changes. Check the group member list.');
-                await reply(
-`*✅ ${fb(cmd === 'kick' ? 'KICKED' : cmd === 'promote' ? 'PROMOTED' : 'DEMOTED')}*
-${DIV}
-${resolvedTargets.map(j => `\`+${j.split('@')[0]}\``).join('\n')}
-${DIV}${FOOT}`);
-            } catch (e) {
-                console.error(`[Cmd] ${cmd} failed:`, e.message);
-            }
-            break;
-        }
-
-        case 'mute':
-        case 'unmute': {
-            if (!(await botIsGroupAdmin(sock, jid))) {
-                // silent
-                break;
-            }
-            try {
-                await sock.groupSettingUpdate(jid, cmd === 'mute' ? 'announcement' : 'not_announcement');
-                await reply(
-`*${cmd === 'mute' ? '🔇' : '🔊'} ${fb(cmd === 'mute' ? 'GROUP MUTED' : 'GROUP UNMUTED')}*
-${DIV}
-${cmd === 'mute' ? '_Only admins can send now._' : '_Everyone can send again._'}
-${DIV}${FOOT}`);
-            } catch (e) {
-                console.error(`[Cmd] ${cmd} failed:`, e.message);
-            }
-            break;
-        }
-
-        case 'tagall': {
-            const meta = await sock.groupMetadata(jid).catch(() => null);
-            if (!meta) break;
-            const note = parts.length ? parts.join(' ') : '';
-            await sock.sendMessage(jid, {
-                text: `📣 *${fb('ATTENTION')}*${note ? '\n' + note : ''}\n\n` +
-                    meta.participants.map(p => `@${p.id.split('@')[0]}`).join(' '),
-                mentions: meta.participants.map(p => p.id)
-            });
             break;
         }
 
@@ -1251,8 +1122,9 @@ Usage: .roll or .roll 2d20
 ${DIV}${FOOT}`);
                 break;
             }
-            const count = m2 ? Math.min(parseInt(m2[1], 10), 100) : 1;
-            const sides = m2 ? Math.min(parseInt(m2[2], 10), 1000) : 6;
+            const count = m2 ? Number(m2[1]) : 1;
+            const sides = m2 ? Number(m2[2]) : 6;
+            if (count < 1 || count > 100 || sides < 2 || sides > 1000) return reply('Use 1–100 dice with 2–1000 sides.');
             const rolls = Array.from({ length: count }, () => Math.floor(Math.random() * sides) + 1);
             const total = rolls.reduce((a, b) => a + b, 0);
             await reply(
@@ -1362,7 +1234,7 @@ ${DIV}${FOOT}`);
         }
 
         default:
-            // unknown commands: silent
+            if (isOwner || listedAdmin) await reply('Unknown command. Use ' + (userSettings.commandPrefix || '.') + 'menu.');
     }
 }
     return handleOwnerCommand;

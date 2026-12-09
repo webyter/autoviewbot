@@ -35,6 +35,7 @@ function fixture(options = {}) {
     let attempts = 0;
     const handler = make({
         userSettings: settings, sendToParent: msg => updates.push(msg),
+        ...(options.persistSettings ? { persistSettings: options.persistSettings } : {}),
         loadBaileys: async () => ({
             jidNormalizedUser: j => j.replace(/:\d+@/, '@'),
             isLidUser: j => !!j?.endsWith('@lid'), isPnUser: j => !!j?.endsWith('@s.whatsapp.net'),
@@ -159,6 +160,29 @@ async function test(name, fn) { await fn(); passed++; console.log(`  ok ${name}`
         assert.equal(f.settings.commandPrefix, '##');
         await f.run('##prefix abc');
         assert.equal(f.settings.commandPrefix, '##');
+    });
+    await test('failed persistence does not change local settings or claim success', async () => {
+        const f = fixture({ persistSettings: async () => false });
+        await f.run('.anticall on');
+        assert.equal(f.settings.anticall, undefined);
+        assert.match(f.sent[0].content.text, /Could not save/);
+    });
+    await test('successful persistence is acknowledged before replying', async () => {
+        let saved;
+        const f = fixture({ persistSettings: async changes => { saved = changes; return true; } });
+        await f.run('.anticall on');
+        assert.deepEqual(saved, { anticall: true });
+        assert.equal(f.settings.anticall, true);
+        assert.equal(f.sent.length, 1);
+    });
+    await test('invalid dice, polls and emoji settings get feedback', async () => {
+        for (const cmd of ['.roll 0d6', '.roll 2d0', '.poll Test | A | a', '.emojis hello']) {
+            const f = fixture();
+            await f.run(cmd);
+            assert.equal(f.sent.length, 1);
+            assert.ok(f.sent[0].content.text);
+            assert.equal(f.updates.length, 0);
+        }
     });
     console.log(`\n${passed} passed, 0 failed`);
 })().catch(err => { console.error(err); process.exitCode = 1; });

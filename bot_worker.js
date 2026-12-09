@@ -14,6 +14,11 @@ const { askGroq, clearHistory, transcribeVoice } = require('./lib/groqAI');
 const { RecoveryCache } = require('./lib/store');
 // Dot-command engine — ported from the GitHub version (see commands.js header).
 const makeHandleOwnerCommand = require('./commands');
+const { parseCommand, commandDeduper } = require('./lib/command-parser');
+const acceptCommand = commandDeduper();
+let commandTail = Promise.resolve();
+let commandsPending = 0;
+const settingsRequests = new Map();
 
 const userId = process.argv[2];
 if (!userId) process.exit(1);
@@ -398,6 +403,14 @@ let _proto = null;
 const handleOwnerCommand = makeHandleOwnerCommand({
     userSettings,
     sendToParent,
+    persistSettings: changes => new Promise(resolve => {
+        if (!process.connected || settingsRequests.size >= 8) return resolve(false);
+        const requestId = require('node:crypto').randomUUID();
+        const timer = setTimeout(() => { settingsRequests.delete(requestId); resolve(false); }, 10000);
+        settingsRequests.set(requestId, { resolve, timer });
+        try { process.send({ type: 'UPDATE_SETTINGS', changes, requestId }, err => { if (err) { clearTimeout(timer); settingsRequests.delete(requestId); resolve(false); } }); }
+        catch { clearTimeout(timer); settingsRequests.delete(requestId); resolve(false); }
+    }),
     loadBaileys,
     clearHistory,
     getCurrentSocket: () => currentSocket,
@@ -549,6 +562,18 @@ async function triggerPairingCode(sock, phone) {
 
 process.on('message', async (msg) => {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'SETTINGS_ACK') {
+        const request = settingsRequests.get(msg.requestId);
+        if (!request) return;
+        clearTimeout(request.timer);
+        settingsRequests.delete(msg.requestId);
+        request.resolve(msg.ok === true);
+        if (msg.ok && msg.settings) {
+            for (const key of SETTINGS_KEYS) if (Object.hasOwn(msg.settings, key)) userSettings[key] = msg.settings[key];
+            if ('presence' in msg.settings && currentSocket) applyPresence(currentSocket);
+        }
+        return;
+    }
     if (msg.type === 'GROQ_API_KEY') {
         if (msg.key) process.env.GROQ_API_KEY = msg.key;
         else delete process.env.GROQ_API_KEY;
@@ -1052,9 +1077,7 @@ async function start() {
             const otherMsgs = messages.filter(m => {
                 if (!m.key || m.key.remoteJid === 'status@broadcast') return false;
                 const text = (() => { const c = unwrapContent(m.message) || {}; return (c.conversation || c.extendedTextMessage?.text || '').trim(); })();
-                const pfx = userSettings.commandPrefix || '.';
-                const hasPfx = text.startsWith(pfx) ? pfx : (text.startsWith('.') ? '.' : null);
-                if (m.key.fromMe === true && hasPfx && text.length > hasPfx.length && ageOf(m) <= 120) return true;
+                if (parseCommand(text, userSettings.commandPrefix)) return m.key.fromMe === true && ageOf(m) <= 120;
                 // protocolMessage type 0 (REVOKE) = revocation notice — the anti-delete
                 // payoff of an offline batch.
                 if (m.message?.protocolMessage && (m.message.protocolMessage.type === 0 || m.message.protocolMessage.type === 'REVOKE')) return ageOf(m) <= 6 * 60 * 60;
@@ -1356,142 +1379,6 @@ async function start() {
                 }
             }
 
-            // 1c. Group Admin Tools (dot commands, reply/tag/number all work, gated by groupAdmin toggle)
-            const rawTxtGA = m.message.conversation || m.message.extendedTextMessage?.text || '';
-            const pfx = userSettings.commandPrefix || '.';
-            // Account-wide .antilink settings belong to the owner command engine.
-            if (jid.endsWith('@g.us') && userSettings.groupAdmin) {
-                const rawTxt = rawTxtGA;
-                const txt = rawTxt.trim();
-                const hasPfx = txt.startsWith(pfx) ? pfx : (txt.startsWith('.') ? '.' : null);
-                if (hasPfx) {
-                    const args = txt.slice(hasPfx.length).split(/\s+/);
-                    const cmd = args[0].toLowerCase();
-                    const groupCmds = new Set(['promote','demote','kick','remove','add','mute','unmute','invite','tagall','hidetag','requests','approve','reject','ephemeral','joinmode','addmode','desc','revoke','leave','rules']);
-                    if (groupCmds.has(cmd)) {
-                        const ctx = m.message.extendedTextMessage?.contextInfo || {};
-                        const getTarget = () => {
-                            if (ctx.participant) return jidNormalizedUser(ctx.participant);
-                            if (ctx.mentionedJid?.[0]) return jidNormalizedUser(ctx.mentionedJid[0]);
-                            const num = args[1]?.replace(/[^0-9]/g,''); if (num && num.length>=8) return num + '@s.whatsapp.net';
-                            return null;
-                        };
-                        const target = getTarget();
-                        let handledGA = false;
-                        try {
-                            const metaGA = await sock.groupMetadata(jid).catch(()=>null);
-                            if (!metaGA) continue; // this message failed — don't drop the rest of the batch
-                            const senderGA = m.key.participant;
-                            const botIdsGA = [sock.user?.id, sock.user?.lid, state.creds?.me?.id].filter(Boolean).map(j=>jidNormalizedUser(j));
-                            const isSenderAdminGA = metaGA?.participants.find(p=> jidNormalizedUser(p.id)===jidNormalizedUser(senderGA) || (isLidUser(senderGA) && p.lid && jidNormalizedUser(p.lid)===jidNormalizedUser(senderGA)) )?.admin;
-                            const isBotAdminGA = metaGA?.participants.find(p=> botIdsGA.includes(jidNormalizedUser(p.id)) || (p.lid && botIdsGA.includes(jidNormalizedUser(p.lid))) )?.admin;
-                            // Mention the target's REAL phone jid (prefer the group
-                            // roster's pn entry) so @mentions show names, not digits
-                            const targetPnGA = target ? ((metaGA.participants.find(p=> jidNormalizedUser(p.id)===target || (p.lid && jidNormalizedUser(p.lid)===target)) || {}).id || target) : target;
-                            const targetOpJid = targetPnGA || target;
-                            // Sender or bot lacks group admin rights — don't swallow
-                            // the message. Fall through to the owner command engine
-                            // below (4.5), which re-checks authorization itself. The
-                            // old `continue` here killed owner commands (.antilink,
-                            // .tagall, .kick) whenever the owner's phone wasn't in
-                            // the group's admin roster.
-                            if (isSenderAdminGA && isBotAdminGA) {
-                            if (cmd==='promote' && target) { if (!require('./lib/command-access').participantSucceeded(await sock.groupParticipantsUpdate(jid, [targetOpJid], 'promote'))) throw new Error('Member operation not confirmed'); await sock.sendMessage(jid, {text: `✅ Promoted @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
-                            else if (cmd==='demote' && target) { if (!require('./lib/command-access').participantSucceeded(await sock.groupParticipantsUpdate(jid, [targetOpJid], 'demote'))) throw new Error('Member operation not confirmed'); await sock.sendMessage(jid, {text: `✅ Demoted @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
-                            else if ((cmd==='kick'||cmd==='remove') && target) { if (!require('./lib/command-access').participantSucceeded(await sock.groupParticipantsUpdate(jid, [targetOpJid], 'remove'))) throw new Error('Member operation not confirmed'); await sock.sendMessage(jid, {text: `✅ Removed @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
-                            else if (cmd==='add' && target) { if (!require('./lib/command-access').participantSucceeded(await sock.groupParticipantsUpdate(jid, [targetOpJid], 'add'))) throw new Error('Member operation not confirmed'); await sock.sendMessage(jid, {text: `✅ Added @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
-                            else if (cmd==='mute') { await sock.groupSettingUpdate(jid, 'announcement'); await sock.sendMessage(jid, {text: '🔒 Group muted (announcement)'}); }
-                            else if (cmd==='unmute') { await sock.groupSettingUpdate(jid, 'not_announcement'); await sock.sendMessage(jid, {text: '🔓 Group unmuted'}); }
-                            else if (cmd==='invite') { const code=await sock.groupInviteCode(jid); await sock.sendMessage(jid, {text: `https://chat.whatsapp.com/${code}`}); }
-                            else if (cmd==='tagall') { const txtAll=metaGA.participants.map(p=>'@'+p.id.split('@')[0]).join(' '); await sock.sendMessage(jid, {text: txtAll, mentions: metaGA.participants.map(p=>p.id)}); }
-                            else if (cmd==='hidetag' && args.slice(1).join(' ').trim()) { const txtH=args.slice(1).join(' '); await sock.sendMessage(jid, {text: txtH, mentions: metaGA.participants.map(p=>p.id)}); }
-                            else if (cmd==='requests') {
-                                const pending = await sock.groupRequestParticipantsList(jid);
-                                if (!pending.length) { await sock.sendMessage(jid, { text: '✅ No pending join requests.' }); }
-                                else {
-                                    const lines = pending.slice(0, 20).map(r => `• ${(r.jid||'').split('@')[0]}`).join('\n');
-                                    await sock.sendMessage(jid, { text: `📥 *Pending join requests* (${pending.length})\n\n${lines}\n\nUse .approve <number> or .reject <number>` });
-                                }
-                            }
-                            else if (cmd==='approve' || cmd==='reject') {
-                                const num = (args[1]||'').replace(/\D/g,'');
-                                if (!num) { await sock.sendMessage(jid, { text: `Usage: .${cmd} <number>` }); }
-                                else {
-                                    const target = num.includes('@') ? num : `${num}@s.whatsapp.net`;
-                                    const res = await sock.groupRequestParticipantsUpdate(jid, [target], cmd === 'approve' ? 'approve' : 'reject').catch(e => { throw e; });
-                                    const ok = Array.isArray(res) && res.some(r => r.status === '200');
-                                    await sock.sendMessage(jid, { text: ok ? `✅ ${cmd === 'approve' ? 'Approved' : 'Rejected'} @${num}` : `⚠️ ${cmd === 'approve' ? 'Approval' : 'Rejection'} failed for @${num}` });
-                                }
-                            }
-                            else if (cmd==='ephemeral') {
-                                const sub = (args[1]||'').toLowerCase();
-                                const map = { off: 0, '1': 86400, '24h': 86400, '7d': 604800, '90d': 7776000 };
-                                const secs = map[sub];
-                                if (secs === undefined) { await sock.sendMessage(jid, { text: 'Usage: .ephemeral off | 24h | 7d | 90d' }); }
-                                else {
-                                    await sock.groupToggleEphemeral(jid, secs);
-                                    await sock.sendMessage(jid, { text: secs ? `🕶 Disappearing messages: ${sub}` : '🕶 Disappearing messages: off' });
-                                }
-                            }
-                            else if (cmd==='joinmode') {
-                                const sub = (args[1]||'').toLowerCase();
-                                if (sub !== 'on' && sub !== 'off') { await sock.sendMessage(jid, { text: 'Usage: .joinmode on | off  (on = join requests need approval)' }); }
-                                else {
-                                    await sock.groupJoinApprovalMode(jid, sub === 'on' ? 'on' : 'off');
-                                    await sock.sendMessage(jid, { text: sub === 'on' ? '🔐 Join requests now need approval.' : '🔓 Anyone with the link can join.' });
-                                }
-                            }
-                            else if (cmd==='addmode') {
-                                const sub = (args[1]||'').toLowerCase();
-                                if (sub !== 'on' && sub !== 'off') { await sock.sendMessage(jid, { text: 'Usage: .addmode on | off  (on = only admins can add members)' }); }
-                                else {
-                                    await sock.groupMemberAddMode(jid, sub === 'on' ? 'admin_add' : 'all_member_add');
-                                    await sock.sendMessage(jid, { text: sub === 'on' ? '👥 Only admins can add members.' : '👥 Everyone can add members.' });
-                                }
-                            }
-                            else if (cmd==='desc') {
-                                const text = args.slice(1).join(' ').trim();
-                                if (!text) { await sock.sendMessage(jid, { text: 'Usage: .desc <group description>' }); }
-                                else {
-                                    await sock.groupUpdateDescription(jid, text);
-                                    await sock.sendMessage(jid, { text: '📝 Group description updated.' });
-                                }
-                            }
-                            else if (cmd==='revoke') {
-                                await sock.groupRevokeInvite(jid);
-                                await sock.sendMessage(jid, { text: '🔁 Invite link revoked — the old link no longer works.' });
-                            }
-                            else if (cmd==='leave') {
-                                // Say goodbye BEFORE leaving — after groupLeave()
-                                // the bot is no longer in the chat and the
-                                // message would fail to send.
-                                await sock.sendMessage(jid, { text: '👋 Leaving this group.' });
-                                await sock.groupLeave(jid);
-                                continue;
-                            }
-                            else if (cmd==='rules') {
-                                const meta = metaGA;
-                                const admins = (meta.participants||[]).filter(p=>p.admin).map(p=>(p.id||'').split('@')[0]);
-                                await sock.sendMessage(jid, { text: `📋 *${meta.subject}*\n\nMembers: ${meta.participants?.length||0}\nAdmins: ${admins.join(', ')||'—'}\n${meta.desc ? `\n${meta.desc}` : ''}` });
-                            }
-                            handledGA = true;
-                            } // end admin-gated group command chain
-                        } catch(e){
-                            handledGA = true; // never execute a failed or ambiguous mutation twice
-                            console.error('[GroupAdmin] error', e.message);
-                            await sock.sendMessage(jid, { text: 'Group operation failed or could not be confirmed.' }).catch(() => {});
-                        }
-                        // Only the admin-gated chain above consumes the command.
-                        // When the sender or the bot lacks group-admin rights the
-                        // message must fall through to the owner command engine
-                        // (4.5) — the old unconditional `continue` made .kick,
-                        // .tagall, .antilink ... dead for an owner who is not a
-                        // group admin himself.
-                        if (handledGA) continue;
-                    }
-                }
-            }
-
             // 2. Auto View Status — EVERY delivery is viewed, even duplicates
             //    (WhatsApp re-delivers unviewed statuses with fresh ids)
             //    Never skip the read when the author can't be resolved — skipping
@@ -1592,11 +1479,14 @@ async function start() {
             // admin block above so group tools keep priority in groups.
             {
                 const cmdText = (m.message?.conversation || m.message?.extendedTextMessage?.text || '').trim();
-                const pfx = userSettings.commandPrefix || '.';
-                const hasCmdPfx = cmdText.startsWith(pfx) ? pfx : (cmdText.startsWith('.') ? '.' : null);
-                if (hasCmdPfx && cmdText.length > hasCmdPfx.length) {
+                if (parseCommand(cmdText, userSettings.commandPrefix)) {
+                    if (!acceptCommand(m.key)) continue;
                     console.log(`[Cmd] ${m.key.fromMe ? 'owner' : 'remote'} ${cmdText.split(/\s+/)[0]} in ${jid}`);
-                    await handleOwnerCommand(sock, cmdText, m, jid);
+                    if (commandsPending >= 8) continue;
+                    commandsPending++;
+                    const job = commandTail.then(() => currentSocket === sock && !shuttingDown ? handleOwnerCommand(sock, cmdText, m, jid) : undefined);
+                    commandTail = job.catch(() => {});
+                    try { await job; } finally { commandsPending--; }
                     continue;
                 }
             }
@@ -1785,10 +1675,7 @@ process.on('disconnect', () => {
     // would trip the manager's crash-loop counter and risk a session wipe after
     // rapid pm2 restarts.
     console.error('[Worker] Parent disconnected, exiting.');
-    if (currentSocket) {
-        try { currentSocket.ws?.close(); } catch {}
-    }
-    process.exit(0);
+    void shutdownWorker();
 });
 
 process.on('unhandledRejection', (reason) => {

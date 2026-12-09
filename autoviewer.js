@@ -400,10 +400,15 @@ async function startUserBot(username, clearSession = false, force = false, phone
                     };
                     dbTransaction((db) => {
                         const u = db[username];
-                        if (!u) return;
+                        if (!u || instances.get(username)?.child !== child) throw new Error('Worker no longer owns account');
                         for (const k of WORKER_EDITABLE_KEYS) {
-                            if (k in changes) u[KEYMAP[k] || k] = changes[k];
+                            if (Object.hasOwn(changes, k)) u[KEYMAP[k] || k] = changes[k];
                         }
+                        if (Object.hasOwn(changes, 'persona')) u.persona = u.botInstructions;
+                        u.updatedAt = Date.now();
+                    }).then(ok => {
+                        if (instances.get(username)?.child !== child || !child.connected) return;
+                        try { child.send({ type: 'SETTINGS_ACK', requestId: msg.requestId, ok, settings: ok ? workerSettingsPayload(readDB()[username]) : undefined }, () => {}); } catch {}
                     });
                     break;
                 }
