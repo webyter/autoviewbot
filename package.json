@@ -5,7 +5,7 @@
   "main": "autoviewer.js",
   "scripts": {
     "start": "node autoviewer.js",
-    "test": "node test/csrf-client.js && node test/command-dispatch.js && node test/lifecycle.js && node test/backoff.js && node test/performance.js && node test/pairing-state.js && node test/project-fixes.js && node test/quoted-media.js && node test/media-metadata.js && node test/creds-presence-guard.js && node test/notification-presence.js && node test/command-regressions.js && node test/status-reaction.js && node test/status-crypto.js && node test/status-content.js && node test/status-ack.js && node test/session-heal.js && node test/smoke.js && node test/media.js && node test/media-stream.js && node test/features.js && node test/worker-boot.js && node test/pages.js && node test/keepalive.js && node test/render-config.js && node test/groq-key.js && node test/compat-api.js",
+    "test": "node test/proxy-config.js && node test/csrf-client.js && node test/command-dispatch.js && node test/lifecycle.js && node test/backoff.js && node test/performance.js && node test/pairing-state.js && node test/project-fixes.js && node test/quoted-media.js && node test/media-metadata.js && node test/creds-presence-guard.js && node test/notification-presence.js && node test/command-regressions.js && node test/status-reaction.js && node test/status-crypto.js && node test/status-content.js && node test/status-ack.js && node test/session-heal.js && node test/smoke.js && node test/media.js && node test/media-stream.js && node test/features.js && node test/worker-boot.js && node test/pages.js && node test/keepalive.js && node test/render-config.js && node test/groq-key.js && node test/compat-api.js",
     "render:init": "node scripts/render-config.js"
   },
   "engines": {

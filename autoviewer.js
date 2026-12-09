@@ -20,6 +20,7 @@ const rateLimit = require('express-rate-limit');
 process.env.DOTENV_QUIET = 'true';
 require('dotenv/config');
 const config = require('./config.js');
+const { trustProxy, secureCookiesEnabled, isRenderWeb } = require('./lib/proxy-config');
 const { acquireInstanceLock } = require('./lib/instance-lock');
 const { stopWorker } = require('./lib/worker-lifecycle');
 const lockPath = path.join(process.env.SESSION_DIR || path.join(__dirname, 'session'), 'autoviewer.lock');
@@ -73,7 +74,10 @@ app.use((req, res, next) => {
 // Directly-exposed VPS deployments must not trust X-Forwarded-For (a client
 // could spoof it to dodge the per-IP rate limits). PaaS/reverse-proxy setups
 // keep the previous behavior unless TRUST_PROXY=0 is set.
-app.set('trust proxy', /^[1-9]\d*$/.test(process.env.TRUST_PROXY || '') ? Number(process.env.TRUST_PROXY) : false);
+app.set('trust proxy', trustProxy());
+if (isRenderWeb() && (!trustProxy() || !secureCookiesEnabled())) {
+    console.warn('[Manager] Render web service: set TRUST_PROXY=1 and COOKIE_SECURE=true in the Render Environment dashboard.');
+}
 const loginLimiter = rateLimit({ windowMs: 15*60*1000, max: 20, message: 'Too many login attempts, try later', standardHeaders: true, legacyHeaders: false });
 const registerLimiter = rateLimit({ windowMs: 60*60*1000, max: 10, message: 'Too many registrations, try later', standardHeaders: true, legacyHeaders: false });
 // The dashboard and the admin panel poll status every 4s (15/min per open tab),
@@ -611,12 +615,6 @@ const sessionStore = new FileSessionStore({
 //   COOKIE_SECURE=false -> never secure (plain-HTTP LAN / reverse-proxy setups
 //                          that terminate TLS elsewhere but forward plain HTTP)
 //   unset               -> secure when NODE_ENV=production
-function secureCookiesEnabled() {
-    const v = (process.env.COOKIE_SECURE || '').trim().toLowerCase();
-    if (v === 'true') return true;
-    if (v === 'false') return false;
-    return process.env.NODE_ENV === 'production';
-}
 app.use(session({
     store: sessionStore,
     secret: effectiveSecret,
@@ -646,7 +644,7 @@ app.use((req, res, next) => {
         // No session cookie can be issued over an untrusted HTTP connection
         // when Secure is required. Diagnose deployment rather than loop CSRF.
         if (req.path === '/api/csrf' && secureCookiesEnabled() && !req.secure) {
-            return res.status(503).json({ code: 'COOKIE_TLS_REQUIRED', error: 'Secure session cookies require HTTPS. Check the reverse-proxy TLS and TRUST_PROXY configuration.' });
+            return res.status(503).json({ code: 'COOKIE_TLS_REQUIRED', error: isRenderWeb() ? 'Render HTTPS is not recognized. Set TRUST_PROXY=1 and COOKIE_SECURE=true in the Render Environment dashboard, then redeploy.' : 'Secure session cookies require HTTPS. Check the reverse-proxy TLS and TRUST_PROXY configuration.' });
         }
         if (req.session.csrf) { issueCsrfCookie(req, res); return next(); }
         req.session.csrf = crypto.randomBytes(24).toString('hex');

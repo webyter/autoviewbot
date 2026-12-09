@@ -231,3 +231,7 @@ code.
 | ChatAI replies with an error | Wrong model for your key → set `GROQ_MODEL` (e.g. `openai/gpt-oss-120b`) or check `GET /api/groq-test`. |
 | Service restarts in a loop | `journalctl -u autoviewer -n 50` — a code crash no longer wipes sessions, so the account stays linked. |
 | `.vv` says "Media not available" | The media expired or the sender's device is offline; the bot asks the sender to re-upload, which only works while their phone is online. |
+
+### Render login / CSRF troubleshooting
+
+Render web services automatically default to one trusted proxy hop and secure cookies. Explicit environment variables override those defaults. If the browser reports that HTTPS is not recognized, open the Render service's Environment tab, set `TRUST_PROXY=1` and `COOKIE_SECURE=true`, save and deploy. Do not disable cookie security. Use the service's HTTPS URL. Ensure persistent storage is configured before redeploying: the free tier's ephemeral filesystem can lose sessions and the user database. Do not change `SESSION_SECRET` unnecessarily.
