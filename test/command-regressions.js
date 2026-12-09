@@ -114,6 +114,24 @@ async function test(name, fn) { await fn(); passed++; console.log(`  ok ${name}`
         assert.strictEqual(f.files.length, 1);
         assert.ok(f.files.every(file => !fs.existsSync(file)));
     });
+    await test('.vv reports missing linked-device payload privately', async () => {
+        const f = fixture();
+        await f.run('.vv', { context: { quotedMessage: {} } });
+        assert.equal(f.sent.length, 1);
+        assert.equal(f.sent[0].jid, owner);
+        assert.match(f.sent[0].content.text, /did not deliver/);
+        assert.equal(f.retries.length, 0);
+        assert.equal(f.files.length, 0);
+    });
+    await test('.vv reports withheld media keys without requesting a resend', async () => {
+        const f = fixture();
+        await f.run('.vv', { context: { quotedMessage: { imageMessage: { mediaKey: Buffer.alloc(0), viewOnce: true } } } });
+        assert.equal(f.sent.length, 1);
+        assert.equal(f.sent[0].jid, owner);
+        assert.match(f.sent[0].content.text, /did not provide the media key/);
+        assert.equal(f.retries.length, 0);
+        assert.equal(f.files.length, 0);
+    });
     await test('phone identity does not authorize suffixes or unresolved LIDs', async () => {
         const { samePhone, participantSucceeded } = require('../lib/command-access');
         assert.equal(samePhone('0550001122', '+233550001122'), true);

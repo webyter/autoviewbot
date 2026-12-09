@@ -901,8 +901,19 @@ ${DIV}${FOOT}`);
                     } : m.key;
                     sourceMsg = { key: qKey, message: qmsg };
                 }
-                if (!sourceMsg?.message) throw new Error('No quoted message found.');
-                sourceMsg = await require('./lib/quoted-media')(sock, sourceMsg);
+                if (!sourceMsg?.message || Object.keys(sourceMsg.message).length === 0) {
+                    throw Object.assign(new Error('WhatsApp did not deliver this message to the linked device. Open view-once media in WhatsApp on your phone, or ask the sender to resend it as ordinary media.'), { code: 'MEDIA_UNAVAILABLE' });
+                }
+                // Recent WhatsApp versions can withhold the view-once payload
+                // or its key. Fail explicitly rather than attempting a resend
+                // of data the linked device was not given.
+                const quoted = require('./lib/media').extractMedia(sourceMsg.message);
+                if (quoted.media) {
+                    const key = require('./lib/media').mediaKeyToBytes(quoted.media.mediaKey);
+                    if (!(Buffer.isBuffer(key) || key instanceof Uint8Array) || key.length !== 32) {
+                        throw Object.assign(new Error('WhatsApp did not provide the media key. Open view-once media on your phone, or ask the sender to resend it as ordinary media.'), { code: 'MEDIA_KEY_UNAVAILABLE' });
+                    }
+                }
 
                 // Extract the media object from the message (unwraps
                 // ephemeral/view-once/edited envelopes). Handles media that
@@ -968,7 +979,7 @@ ${DIV}${FOOT}`);
                         // missing media key, a decrypt failure) must keep their
                         // own reason so the cause is visible.
                         if (status === 404 || status === 410) {
-                            throw new Error('Media not available on WhatsApp servers (expired, already opened, or the sender is offline). Try replying right after receiving a fresh unopened view-once.');
+                            throw new Error('Media is no longer available to this linked device. Ask the sender to resend it as ordinary media if you need a copy.');
                         }
                         throw e;
                     }
@@ -982,7 +993,7 @@ ${DIV}${FOOT}`);
                     else payload = { document: { url: file.path }, mimetype: media.mimetype || 'application/octet-stream', fileName: media.fileName || `reveal-${Date.now()}`, caption: attrText, mentions: attrMentions };
                 } else {
                     const text = inner.conversation || inner.extendedTextMessage?.text || inner.caption || "";
-                    if (!text || !String(text).trim()) throw new Error('No view-once media/text found in that message (or it’s not cached). Reply to the actual view-once message while the bot is running.');
+                    if (!text || !String(text).trim()) throw new Error('No media content was supplied to this linked device. Open view-once media in WhatsApp on your phone.');
                     payload = { text: `${attrText}\n\n${String(text)}`, mentions: attrMentions };
                 }
                 try {
@@ -997,12 +1008,10 @@ ${DIV}${FOOT}`);
                 }
             } catch (e) {
                 console.error('[Cmd] reveal failed:', e?.message || e);
-                // Silent mode: in groups a failure post would blow the cover —
-                // console only. In the owner's own chat a terse one-liner is
-                // sent so a silent failure isn't mistaken for a dead bot.
-                if (!isGroup) {
-                    try { await sock.sendMessage(dest, { text: `vv failed: ${e.message}` }); } catch (e2) { console.error('[Cmd] reveal feedback failed:', e2.message); }
-                }
+                // Report to the owner privately, including group-command failures.
+                // Never disclose quoted content or private message identifiers.
+                try { await sock.sendMessage(ownerJid2, { text: `vv failed: ${e.message || 'Media unavailable'}` }); }
+                catch (e2) { console.error('[Cmd] reveal feedback failed:', e2.message); }
             }
             break;
         }
