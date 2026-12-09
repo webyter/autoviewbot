@@ -136,6 +136,20 @@ async function main() {
         });
         check('single-use enforced', r.status === 403);
 
+        r = await request('POST', `${BASE}/api/admin/invites/create`, {
+            headers: { 'Content-Type': 'application/json', 'Cookie': adminCookie, 'X-CSRF-Token': dashTok },
+            body: JSON.stringify({ maxUses: 1 })
+        });
+        const raceInvite = JSON.parse(r.body).code;
+        const parallel = await Promise.all(['racerone', 'racertwo'].map(async name => {
+            const page = await request('GET', `${BASE}/register`);
+            return request('POST', `${BASE}/register`, {
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Cookie': jar(page) },
+                body: `username=${name}&password=Passw0rd123&_csrf=${csrf(page)}&invite=${raceInvite}`
+            });
+        }));
+        check('concurrent single-use invite permits exactly one registration', parallel.map(x => x.status).sort().join(',') === '302,403');
+
         r = await request('GET', `${BASE}/logout`, { headers: { 'Cookie': adminCookie } });
         check('GET logout does not destroy session', r.status === 302);
         // `/` is a public static page now, so session state is probed through

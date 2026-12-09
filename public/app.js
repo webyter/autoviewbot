@@ -548,7 +548,7 @@ async function requestConnection(phoneNumber) {
 async function disconnectSession() {
   try {
     await api('/api/session/disconnect', { method: 'POST', body: '{}' });
-    show('Disconnect requested.');
+    show('Bot stopped. Your linked account was preserved.');
     await refresh();
   } catch (error) {
     show(friendlyError(error), true);

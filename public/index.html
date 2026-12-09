@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f8f5">
   <meta name="description" content="Autoviewer — manage and automate your WhatsApp workspace.">
   <link rel="icon" type="image/svg+xml" href="/brand.svg">
@@ -24,7 +24,6 @@
     })();
   </script>
   <script src="/app.js" defer></script>
-  <script src="/no-zoom.js" defer></script>
 </head>
 <body>
   <section id="login" class="auth-screen">
@@ -145,7 +144,7 @@
               <span id="rental-message" class="rental-message">Rental active</span>
             </div>
             <p id="connection-title" class="connect-title">No active session</p>
-            <p id="connection-note" class="row-hint">Scan the QR code, or enter a phone number to receive a pairing code.</p>
+            <p id="connection-note" aria-live="polite" class="row-hint">Scan the QR code, or enter a phone number to receive a pairing code.</p>
             <div id="connection-controls" class="connect-controls">
               <input id="phone" class="text-input" type="tel" autocomplete="tel" aria-label="WhatsApp phone number with country code" placeholder="e.g. 233501234567">
               <button id="connect" class="button button-outline" type="button">Get pairing code</button>
@@ -313,10 +312,10 @@
         <h2 class="block-title">Session</h2>
         <div class="row session-bottom-row">
           <span class="row-text">
-            <span class="row-label">Disconnect WhatsApp</span>
-            <span id="disconnect-hint" class="row-hint">Unlink or stop this WhatsApp session.</span>
+            <span class="row-label">Stop bot</span>
+            <span id="disconnect-hint" class="row-hint">Stop the bot without removing the linked account.</span>
           </span>
-          <button id="disconnect" class="button button-danger" type="button">Disconnect session</button>
+          <button id="disconnect" class="button button-danger" type="button">Stop bot</button>
         </div>
       </section>
 

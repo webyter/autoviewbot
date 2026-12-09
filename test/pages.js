@@ -17,6 +17,7 @@ const { spawn } = require('child_process');
 const ROOT = path.join(__dirname, '..');
 const PORT = 39917;
 
+let child;
 let passed = 0;
 let failed = 0;
 function t(name, fn) {
@@ -37,9 +38,18 @@ function extractScripts(html) {
 
 (async () => {
     console.log('\nrendered page scripts (dashboard / admin / login / register)');
+    for (const file of ['app.js', 'admin.js', 'register.js']) {
+        t(`${file} parses`, () => new vm.Script(fs.readFileSync(path.join(ROOT, 'public', file), 'utf8'), { filename: file }));
+    }
+    for (const file of ['index.html', 'admin.html', 'register.html']) {
+        t(`${file} permits accessible zoom`, () => {
+            const html = fs.readFileSync(path.join(ROOT, 'public', file), 'utf8');
+            assert.ok(!/user-scalable=no|maximum-scale=1|src="\/no-zoom\.js"/.test(html));
+        });
+    }
 
     const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'av-page-'));
-    const child = spawn(process.execPath, [path.join(ROOT, 'autoviewer.js')], {
+    child = spawn(process.execPath, [path.join(ROOT, 'autoviewer.js')], {
         cwd: ROOT,
         env: { ...process.env, PORT: String(PORT), SESSION_DIR: sessionDir, NODE_ENV: 'development' },
         stdio: ['ignore', 'pipe', 'pipe']
@@ -159,4 +169,4 @@ function extractScripts(html) {
 
 // Never leave a server behind, whatever happens (an orphaned manager keeps
 // port 3000 and fights the real service).
-process.on('exit', () => { try { process.kill(child.pid, 'SIGKILL'); } catch {} });
+process.on('exit', () => { if (child && child.exitCode === null && child.signalCode === null) { try { child.kill('SIGKILL'); } catch {} } });

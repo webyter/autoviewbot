@@ -20,8 +20,8 @@ const rateLimit = require('express-rate-limit');
 process.env.DOTENV_QUIET = 'true';
 require('dotenv/config');
 const config = require('./config.js');
-const { SESSION_BASE, loadDB, dbTransaction, inviteRequired, adminUsernameList } = require('./lib/db');
-const { loadInvites, findLiveInvite, hasActiveInvites, inviteStatus, inviteTransaction } = require('./lib/invites');
+const { SESSION_BASE, loadDB, saveDB, dbTransaction, runExclusive, inviteRequired, adminUsernameList } = require('./lib/db');
+const { loadInvites, saveInvites, findLiveInvite, hasActiveInvites, inviteStatus, inviteTransaction } = require('./lib/invites');
 const { testGroq, getGroqStatus } = require('./lib/groqAI');
 const { startKeepAlive } = require('./lib/keepalive');
 const { AuditLog } = require('./lib/audit');
@@ -910,17 +910,20 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
     const hashed = await bcrypt.hash(password, 10);
     let taken = false;
     let inviteRejected = false;
-    let consumedInviteCode = null; // DB invite to persist only after the user DB commit
-    const saved = await dbTransaction((db) => {
-        if (db[cleanUser]) { taken = true; return; }
+    let consumedInviteCode = null;
+    let saved = false;
+    try {
+        await runExclusive(async () => {
+        const db = loadDB();
+        if (Object.hasOwn(db, cleanUser)) { taken = true; return; }
         const firstUser = Object.keys(db).length === 0;
-        // Atomic invite gate: authoritative check in this serialized
-        // transaction. Env codes bypass the store; admin-managed codes are
-        // re-verified live here so N parallel registrations against a
-        // maxUses:1 code yield one account. Consumption of a DB code is
-        // recorded but deferred until after the user DB is committed — a
-        // failed user save must never burn an invite code.
-        // The first account never needs an invite; it becomes the admin.
+        // The check, reservation and account save share the same queue as
+        // all invite/account mutations. Reserve first so a power failure
+        // cannot leave an active account with an unconsumed single-use invite.
+        if (firstUser && adminUsernameList().length && !adminUsernameList().includes(cleanUser)) {
+            inviteRejected = true;
+            return;
+        }
         if (!firstUser) {
             const invite = String(req.body.invite || '').trim().toUpperCase().slice(0, 64);
             const envCodes = (process.env.INVITE_CODE || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
@@ -972,7 +975,28 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
             botInstructions: '',
             running: false
         };
-    });
+        const oldUses = inviteEntry?.uses || 0;
+        if (inviteEntry) {
+            inviteEntry.uses = oldUses + 1;
+            saveInvites(activeInvites);
+        }
+        try { await saveDB(db); }
+        catch (e) {
+            if (inviteEntry) {
+                try {
+                    inviteEntry.uses = oldUses;
+                    saveInvites(activeInvites);
+                } catch (rollbackError) {
+                    console.error('[Manager] Could not roll back invite reservation:', rollbackError.message);
+                }
+            }
+            throw e;
+        }
+        });
+        saved = true;
+    } catch (e) {
+        console.error('[Manager] Registration transaction failed:', e.message);
+    }
     // A failed transaction is an I/O problem, not a bad invite — check it
     // before the flags so a disk error isn't reported as an invalid code.
     if (!saved) return res.status(500).json({ error: 'Registration failed due to a server error. Please try again.' });
@@ -982,20 +1006,6 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
     // account was created — don't send the user to login as if it worked.
     try { if (!loadDB()[cleanUser]) return res.status(500).json({ error: 'Registration failed due to a server error. Please try again.' }); }
     catch (e) { return res.status(503).json({ error: 'Service temporarily unavailable. Please try again.' }); }
-    // User DB committed successfully — now persist the invite consumption.
-    if (consumedInviteCode) {
-        try {
-            await inviteTransaction((invites) => {
-                if (invites[consumedInviteCode]) {
-                    invites[consumedInviteCode].uses = (invites[consumedInviteCode].uses || 0) + 1;
-                }
-            });
-        } catch (e) {
-            // The account exists; a failed invite-write is the lesser failure.
-            console.error('[Manager] Failed to persist invite consumption:', e.message);
-        }
-    }
-
     // JSON/API clients (v2 frontend) expect a JSON response and an
     // authenticated session immediately; form clients expect the legacy
     // redirect to /login.
@@ -1693,7 +1703,7 @@ registerCompatApi(app, {
     instances,
     lastQrCache,
     lastPairingCodeCache,
-    MAX_INSTANCES,
+    getMaxInstances: () => MAX_INSTANCES,
     clearPendingRestart,
     clearStartupWatchdog,
     startUserBot,
