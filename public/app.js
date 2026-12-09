@@ -4,6 +4,10 @@ const $ = (id) => document.getElementById(id);
 let timer;
 let toastTimer;
 let refreshing = false;
+let nextPollAt = 0;
+let notificationPollAt = 0;
+let notificationsLoading = false;
+let qrRevision = null;
 let settingsDirty = false;
 let refreshError = '';
 let settingsSaveTimer;
@@ -120,6 +124,9 @@ function setAuthenticated(authenticated) {
     } catch {}
   }
   clearInterval(timer);
+  nextPollAt = 0;
+  notificationPollAt = 0;
+  qrRevision = null;
   window.dispatchEvent(new CustomEvent('workspace-auth', { detail: { authenticated } }));
   if (!authenticated) {
     // A failure from the previous session must not silence the next one.
@@ -129,9 +136,9 @@ function setAuthenticated(authenticated) {
   settingsDirty = false;
   refresh();
   timer = setInterval(() => {
-    // A background tab does not need to poll; returning to it refreshes once.
-    if (!document.hidden) refresh();
-  }, 5000);
+    // Keep pairing responsive; stable sessions need fewer network requests.
+    if (!document.hidden && Date.now() >= nextPollAt) refresh();
+  }, 3000);
 }
 
 function setStatus(status = 'unknown') {
@@ -278,6 +285,7 @@ function applySettings(settings = {}) {
 }
 
 function clearQr() {
+  qrRevision = null;
   $('qr').removeAttribute('src');
   $('qr').hidden = true;
   $('qr-wrap').hidden = true;
@@ -343,7 +351,9 @@ function updateRentalStatus(data = {}) {
 
 async function loadNotifications() {
   const wrap = $('notifications-wrap');
-  if (!wrap || $('dashboard').hidden) return;
+  if (!wrap || $('dashboard').hidden || notificationsLoading || Date.now() < notificationPollAt) return;
+  notificationsLoading = true;
+  notificationPollAt = Date.now() + 60000;
   try {
     const data = await api('/api/notifications');
     const items = Array.isArray(data.notifications) ? data.notifications : [];
@@ -399,7 +409,10 @@ async function loadNotifications() {
       wrap.appendChild(card);
     }
   } catch {
+    notificationPollAt = Date.now() + 15000;
     // Keep existing
+  } finally {
+    notificationsLoading = false;
   }
 }
 
@@ -409,6 +422,7 @@ async function refresh() {
   try {
     const data = await api('/api/session');
     refreshError = '';
+    nextPollAt = Date.now() + (['connecting', 'pairing', 'qr', 'reconnecting', 'disconnecting'].includes(data.status) ? 3000 : data.status === 'connected' ? 15000 : 18000);
     setStatus(data.status);
     renderLinkedAccount(data.linkedAccount);
     updateRentalStatus(data);
@@ -452,12 +466,14 @@ async function refresh() {
     }
 
     if (!pairingMode && data.qr) {
+      if (data.qrRevision && qrRevision === data.qrRevision && !$('qr').hidden) return;
       try {
         const qr = await api('/api/session/qr');
         $('qr').onerror = () => {
           clearQr();
           show('Could not display the QR code. Request a new one.', true);
         };
+        qrRevision = data.qrRevision || null;
         $('qr').src = qr.dataUrl;
         $('qr').hidden = false;
         $('qr-wrap').hidden = false;
@@ -474,7 +490,8 @@ async function refresh() {
       signOut();
       return;
     }
-    // This poll repeats every five seconds: announce a new failure once.
+    nextPollAt = Date.now() + 15000;
+    // Announce a new polling failure once.
     const message = friendlyError(error);
     if (message !== refreshError) {
       refreshError = message;
@@ -771,7 +788,10 @@ document.querySelectorAll('.persona-pill').forEach((pill) => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !$('dashboard').hidden) refresh();
+  if (!document.hidden && !$('dashboard').hidden) {
+    notificationPollAt = 0;
+    refresh();
+  }
 });
 
 async function initContactAdmin() {

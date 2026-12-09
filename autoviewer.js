@@ -20,7 +20,7 @@ const rateLimit = require('express-rate-limit');
 process.env.DOTENV_QUIET = 'true';
 require('dotenv/config');
 const config = require('./config.js');
-const { SESSION_BASE, loadDB, saveDB, dbTransaction, runExclusive, inviteRequired, adminUsernameList } = require('./lib/db');
+const { SESSION_BASE, loadDB, readDB, saveDB, dbTransaction, runExclusive, inviteRequired, adminUsernameList } = require('./lib/db');
 const { loadInvites, saveInvites, findLiveInvite, hasActiveInvites, inviteStatus, inviteTransaction } = require('./lib/invites');
 const { testGroq, getGroqStatus } = require('./lib/groqAI');
 const { startKeepAlive } = require('./lib/keepalive');
@@ -311,11 +311,16 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                     lastPairingCodeCache.set(username, { code: msg.code, phone: msg.phone, ts: Date.now(), worker: child });
                     console.log(`[Manager] Pairing code received for ${username}`);
                     break;
+                case 'METRICS':
+                    if (Number.isFinite(msg.rss) && Number.isFinite(msg.heapUsed)) inst.metrics = { rss: msg.rss, heapUsed: msg.heapUsed, cpuPercent: Number.isFinite(msg.cpuPercent) ? msg.cpuPercent : null, at: Date.now() };
+                    break;
                 case 'QR':
-                    if (inst.phoneNumber || inst.status === 'online') break;
+                    if (inst.phoneNumber || inst.status === 'online' || inst.qr === msg.qr) break;
                     inst.errorMsg = null;
                     inst.status = 'connecting';
                     inst.qr = msg.qr;
+                    inst.qrDataUrl = null;
+                    inst.qrRevision = crypto.randomUUID();
                     lastQrCache.set(username, { qr: msg.qr, qrDataUrl: null });
                     // High error correction + a real quiet zone: the centre logo
                     // and rounded container must not stop scanners reading it.
@@ -715,7 +720,7 @@ function requireUser(req, res, next) {
         return res.redirect('/login');
     }
     let db;
-    try { db = loadDB(); }
+    try { db = readDB(); }
     catch (e) { // fail closed: don't log the user out on a transient disk error
         console.error('[Manager] requireUser DB error:', e.message);
         if (req.path.startsWith('/api')) return res.status(503).json({ status: 'error', message: 'Service temporarily unavailable.' });
@@ -743,7 +748,7 @@ function requireAdmin(req, res, next) {
         return res.redirect('/login');
     }
     let db;
-    try { db = loadDB(); }
+    try { db = readDB(); }
     catch (e) { // fail closed
         console.error('[Manager] requireAdmin DB error:', e.message);
         if (req.path.startsWith('/api')) return res.status(503).json({ status: 'error', message: 'Service temporarily unavailable.' });
@@ -1699,6 +1704,7 @@ const registerCompatApi = require('./lib/compat-api');
 registerCompatApi(app, {
     SESSION_BASE,
     loadDB,
+    readDB,
     dbTransaction,
     instances,
     lastQrCache,
@@ -1734,6 +1740,16 @@ const memUsage = () => ({
     heapTotal: Math.round(process.memoryUsage().heapTotal / 1024 / 1024),
     heapUsed: Math.round(process.memoryUsage().heapUsed / 1024 / 1024)
 });
+
+function workerMemory() {
+    let rss = 0, heapUsed = 0, reported = 0, cpuPercent = 0;
+    for (const inst of instances.values()) {
+        if (!inst.metrics || Date.now() - inst.metrics.at > 90000) continue;
+        rss += inst.metrics.rss; heapUsed += inst.metrics.heapUsed;
+        cpuPercent += inst.metrics.cpuPercent || 0; reported++;
+    }
+    return { rss: Math.round(rss), heapUsed: Math.round(heapUsed), cpuPercent: Math.round(cpuPercent * 10) / 10, reported, total: instances.size };
+}
 
 function checkMemoryWarn() {
     const mem = process.memoryUsage();
@@ -1822,6 +1838,12 @@ app.get('/readyz', (req, res) => {
     res.status(ok ? 200 : 503).json({ status: ok ? 'ok' : 'unavailable', checks });
 });
 
+app.get('/api/admin/performance', requireUser, requireAdmin, (req, res) => {
+    const manager = memUsage();
+    const workers = workerMemory();
+    res.json({ manager, workers, totalRssMb: manager.rss + workers.rss });
+});
+
 app.get('/health', (req, res) => {
     checkMemoryWarn();
     const authed = req.session?.user;
@@ -1831,6 +1853,7 @@ app.get('/health', (req, res) => {
         activeBots: instances.size,
         maxBots: MAX_INSTANCES,
         memory: memUsage(),
+
         groq: getGroqStatus(),
         // Keep-alive telemetry: a background job with no visible signal is
         // indistinguishable from one that silently died.

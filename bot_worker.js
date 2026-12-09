@@ -605,6 +605,7 @@ const _statusMsgStore = new Map(); // recent status deliveries for anti-delete
 // stay the hot path; the file is the cold copy that survives a restart, so
 // `.vv` and anti-delete can still recover a message that arrived before the
 // bot was restarted (see lib/store.js).
+let recoveryCacheLoaded = false;
 const _recoveryCache = new RecoveryCache({
     file: path.join(sessionDir, 'recovery-cache.json'),
     log: (m) => console.log(`[Worker:${userId}] RecoveryCache: ${m}`)
@@ -626,6 +627,19 @@ setInterval(() => {
 // Periodic in-memory cache purge (every 2 days) so long-running bots don't
 // accumulate message/LID/heal state forever. Purely in-memory: auth/session
 // files and settings are untouched, so the bot stays linked and connected.
+// Low-frequency telemetry avoids per-request process inspection.
+let lastCpu = process.cpuUsage();
+let lastCpuAt = process.hrtime.bigint();
+function publishMetrics() {
+    const now = process.hrtime.bigint(), cpu = process.cpuUsage();
+    const elapsed = Number(now - lastCpuAt) / 1000;
+    const delta = (cpu.user - lastCpu.user) + (cpu.system - lastCpu.system);
+    lastCpu = cpu; lastCpuAt = now;
+    const mem = process.memoryUsage();
+    sendToParent({ type: 'METRICS', rss: mem.rss / 1048576, heapUsed: mem.heapUsed / 1048576, cpuPercent: elapsed > 0 ? delta / elapsed * 100 : 0 });
+}
+setInterval(publishMetrics, 30000).unref();
+
 const CACHE_PURGE_MS = 2 * 24 * 60 * 60 * 1000;
 const cachePurgeTimer = setInterval(() => {
     _lidPnCache.clear();
@@ -655,10 +669,14 @@ async function start() {
 
     // Reload settings in case they changed while we were disconnected
     refreshSettings();
+    publishMetrics();
 
     // Restore the durable recovery cache (media that arrived before the last
     // restart is still recoverable — WhatsApp keeps it on the sender's device).
-    try { _recoveryCache.load(); } catch (e) { console.error('[RecoveryCache] load failed:', e.message); }
+    if (!recoveryCacheLoaded) {
+        recoveryCacheLoaded = true;
+        try { _recoveryCache.load(); } catch (e) { console.error('[RecoveryCache] load failed:', e.message); }
+    }
 
     // Fetch latest WA Web version to avoid 405 (client_too_old) rejection.
     // Hard 15s cap — a hanging fetch must not stall connection startup.
