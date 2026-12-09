@@ -142,3 +142,7 @@ Settings **export** was removed — there is no backup download endpoint.
 still be restored. Import accepts only validated user-editable settings;
 account roles, rental expiry, lifecycle state and secrets cannot be imported.
 This API does not restore WhatsApp credentials; the full archive does.
+
+### Manager lock and graceful restart
+
+The manager creates `autoviewer.lock` exclusively in SESSION_DIR before opening the user database. A conflicting lock blocks startup rather than risking duplicate managers. Normal shutdown releases it. After a hard kill or power failure, inspect the PID in the lock and verify no manager is alive (including other service supervisors) before removing **only** the stale lock. Never delete credentials or the session directory to recover a lock. Use the PM2 ecosystem configuration with its 12-second kill timeout so workers can flush credentials. A worker replacement waits for the previous tracked child to exit; if an orphan is detected, the manager refuses to spawn until that process is gone.

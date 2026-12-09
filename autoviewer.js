@@ -20,6 +20,13 @@ const rateLimit = require('express-rate-limit');
 process.env.DOTENV_QUIET = 'true';
 require('dotenv/config');
 const config = require('./config.js');
+const { acquireInstanceLock } = require('./lib/instance-lock');
+const { stopWorker } = require('./lib/worker-lifecycle');
+const lockPath = path.join(process.env.SESSION_DIR || path.join(__dirname, 'session'), 'autoviewer.lock');
+let releaseInstanceLock;
+try { releaseInstanceLock = acquireInstanceLock(lockPath); }
+catch (err) { console.error('[Manager]', err.message); process.exit(1); }
+process.on('exit', releaseInstanceLock);
 const { SESSION_BASE, loadDB, readDB, saveDB, dbTransaction, runExclusive, inviteRequired, adminUsernameList } = require('./lib/db');
 const { loadInvites, saveInvites, findLiveInvite, hasActiveInvites, inviteStatus, inviteTransaction } = require('./lib/invites');
 const { testGroq, getGroqStatus } = require('./lib/groqAI');
@@ -28,39 +35,8 @@ const { AuditLog } = require('./lib/audit');
 const backup = require('./lib/backup');
 
 
-// Prevent duplicate manager processes (causes port conflicts and worker churn).
-const INSTANCE_LOCK_FILE = path.join(SESSION_BASE, 'autoviewer.lock');
 let shuttingDown = false;
-function releaseInstanceLock() {
-    try {
-        if (!fs.existsSync(INSTANCE_LOCK_FILE)) return;
-        const pid = fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8').trim();
-        if (pid === String(process.pid)) fs.unlinkSync(INSTANCE_LOCK_FILE);
-    } catch {}
-}
-function acquireInstanceLock() {
-    try {
-        fs.mkdirSync(SESSION_BASE, { recursive: true });
-        if (fs.existsSync(INSTANCE_LOCK_FILE)) {
-            const raw = fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8').trim();
-            const pid = parseInt(raw, 10);
-            if (pid && pid !== process.pid) {
-                try {
-                    process.kill(pid, 0);
-                    console.error(`[Manager] Another autoviewer instance is already running (pid ${pid}). Exiting to avoid conflicts.`);
-                    process.exit(1);
-                } catch {
-                    // stale lock
-                }
-            }
-        }
-        fs.writeFileSync(INSTANCE_LOCK_FILE, String(process.pid));
-    } catch (e) {
-        console.warn('[Manager] Could not acquire instance lock:', e.message);
-    }
-}
-acquireInstanceLock();
-process.on('exit', releaseInstanceLock);
+const replacingWorkers = new Set();
 
 // Official WhatsApp glyph (Simple Icons path) — used for the QR overlay and
 // the favicon. The previous hand-drawn path rendered as a distorted blob.
@@ -211,7 +187,8 @@ function clearStartupWatchdog(username) {
     }
 }
 
-function startUserBot(username, clearSession = false, force = false, phoneNumber = null) {
+async function startUserBot(username, clearSession = false, force = false, phoneNumber = null) {
+    if (replacingWorkers.has(username)) return 'busy';
     const cooling = instances.get(username)?.retryAt;
     if (cooling && cooling > Date.now()) throw Object.assign(new Error('Connection retry is cooling down. Please wait.'), { status: 429 });
     if (shuttingDown) throw Object.assign(new Error('Server is shutting down'), { status: 503 });
@@ -240,21 +217,27 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
     lastQrCache.delete(username);
     lastPairingCodeCache.delete(username);
 
-    // Properly clean up any stale instance before starting
+    // Wait for the old process to exit before opening another socket or
+    // touching its credential files. A concurrent start is rejected.
     if (instances.has(username)) {
         const existing = instances.get(username);
-        if (existing.child) {
-            try { existing.child.kill('SIGKILL'); } catch (e) {}
-        }
-        instances.delete(username);
+        replacingWorkers.add(username);
+        try {
+            existing.status = 'stopping';
+            await stopWorker(existing.child);
+            if (existing.stopRequested || shuttingDown || !Object.hasOwn(readDB(), username)) return 'busy';
+            if (instances.get(username) === existing) instances.delete(username);
+            startingLock.delete(username);
+        } finally { replacingWorkers.delete(username); }
     }
-    // Reap any orphaned worker for this account not tracked in `instances`
-    // (e.g. left behind by a manager crash where cleanup() never ran). A second
-    // live connection to the same WA account causes MessageCounterError -> 428.
-    // Match both the installation/session directory and the exact username.
-    if (isValidUsername(username)) require('./lib/worker-cleanup')({
+    if (shuttingDown) return 'busy';
+    if (instances.size >= MAX_INSTANCES && !instances.has(username)) return 'capacity';
+    const orphans = isValidUsername(username) ? require('./lib/worker-cleanup')({
         script: path.join(__dirname, 'bot_worker.js'), sessionBase: SESSION_BASE, username
-    });
+    }) : [];
+    // Orphan cleanup signals the process but does not wait for it.
+    // Refuse to fork until it has gone away.
+    if (orphans.length) throw Object.assign(new Error('Previous worker is shutting down. Retry shortly.'), { status: 503 });
 
     startingLock.add(username);
 
@@ -449,7 +432,7 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                     console.error(`[Manager] DB unreadable when ${username}'s worker exited:`, e.message);
                     return;
                 }
-                if (!shuttingDown && db[username]?.running) {
+                if (!shuttingDown && !replacingWorkers.has(username) && db[username]?.running) {
                     clearPendingRestart(username);
                     // Track consecutive crashes: only clear the session if the worker
                     // keeps dying within a short window (likely corrupt session state).
@@ -491,7 +474,7 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                         }
                     }
                     console.log(`[Manager] Restarting ${username} in 3s${clearSession ? ' (clearing session)' : ''}...`);
-                    const tid = setTimeout(() => {
+                    const tid = setTimeout(async () => {
                         pendingRestarts.delete(username);
                         let db2;
                         try { db2 = loadDB(); } catch (e) {
@@ -500,7 +483,7 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                         }
                         if (db2[username]?.running) {
                             let started;
-                            try { started = startUserBot(username, clearSession, false, restartPhone); }
+                            try { started = await startUserBot(username, clearSession, false, restartPhone); }
                             catch (err) {
                                 // fork() can throw (EMFILE/EAGAIN); a throw in a
                                 // timer callback would take down the manager and
@@ -559,46 +542,15 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
 
         console.log(`[Manager] Forked worker for ${username} (pid ${child.pid}). Active: ${instances.size}/${MAX_INSTANCES}`);
 
-        // Watchdog: kill + restart if stuck in 'starting' for 45s
-        const wd = setTimeout(() => {
+        // The exit handler owns restart scheduling. Never fork while the
+        // watchdog's previous worker is still alive.
+        const wd = setTimeout(async () => {
             startupWatchdogs.delete(username);
             const inst = instances.get(username);
-            if (inst && inst.status === 'starting') {
-                console.log(`[Manager] ${username} stuck in starting state. Restarting...`);
-                if (inst.child) {
-                    try { inst.child.kill(); } catch (e) {}
-                }
-                instances.delete(username);
-                // (audit L9) the lock now spans the worker lifetime; the killed
-                // child's exit event releases it asynchronously, so clear it
-                // here before the immediate restart
-                startingLock.delete(username);
-                let db;
-                try { db = loadDB(); } catch (e) {
-                    // Same fail-soft rule as the exit handler: a disk hiccup
-                    // here must not escalate into a process-wide crash.
-                    console.error(`[Manager] DB unreadable during watchdog restart of ${username}:`, e.message);
-                    return;
-                }
-                if (db[username]?.running) {
-                    // Do NOT clear the session — the worker may just be slow to
-                    // connect (network/WA version fetch). Session is only cleared
-                    // by the crash-loop logic in the exit handler.
-                    let started;
-                    try { started = startUserBot(username, false, false, inst.phoneNumber); }
-                    catch (err) {
-                        console.error(`[Manager] Watchdog restart of ${username} failed:`, err.message);
-                        dbTransaction((db) => { if (db[username]) db[username].running = false; });
-                        return;
-                    }
-                    if (started === 'capacity') {
-                        // Slots filled while the watchdog was waiting — don't
-                        // strand a ghost "running" state the dashboard can't start.
-                        console.log(`[Manager] ${username} restart aborted: capacity full. Marking stopped.`);
-                        dbTransaction((db) => { if (db[username]) db[username].running = false; });
-                    }
-                }
-            }
+            if (inst?.child !== child || inst.status !== 'starting') return;
+            console.log(`[Manager] ${username} stuck in starting state. Stopping worker.`);
+            try { await stopWorker(child); }
+            catch (err) { console.error('[Manager] Watchdog stop failed:', err.message); }
         }, 45000);
         startupWatchdogs.set(username, wd);
     } catch (e) {
@@ -1219,7 +1171,7 @@ app.post('/bot/start', writeLimiter, requireUser, ah(async (req, res) => {
         return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     }
     clearPendingRestart(username);
-    const started = startUserBot(username, false);
+    const started = await startUserBot(username, false);
     if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
     if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     const saved = await dbTransaction((db) => {
@@ -1239,15 +1191,9 @@ app.post('/bot/stop', writeLimiter, requireUser, ah(async (req, res) => {
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not save the account state. Try again.' });
     const inst = instances.get(username);
     if (inst && inst.child) {
-        inst.child.kill();
-        await new Promise(r => setTimeout(r, 1000));
-        // Graceful SIGTERM can be stuck on a busy event loop — make sure the
-        // worker actually dies so a re-start can't double-session the account
-        if (inst.child.exitCode === null && inst.child.signalCode === null) {
-            try { inst.child.kill('SIGKILL'); } catch (e) {}
-        }
-        // Only remove if it's still the SAME instance — a restart clicked
-        // during the 1s window replaced it and must not be orphaned
+        inst.stopRequested = true;
+        inst.status = 'stopping';
+        await stopWorker(inst.child);
         if (instances.get(username) === inst) instances.delete(username);
     }
     // Purge crash/wipe/QR bookkeeping for a manual stop
@@ -1265,7 +1211,7 @@ app.post('/bot/restart', writeLimiter, requireUser, ah(async (req, res) => {
     if (instances.size >= MAX_INSTANCES && !instances.has(username)) {
         return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     }
-    const started = startUserBot(username, false, true);
+    const started = await startUserBot(username, false, true);
     if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
     if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     const saved = await dbTransaction((db) => {
@@ -1282,7 +1228,7 @@ app.post('/api/refresh-qr', writeLimiter, requireUser, ah(async (req, res) => {
         return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     }
     clearPendingRestart(username);
-    const started = startUserBot(username, false, true);
+    const started = await startUserBot(username, false, true);
     if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
     if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     const saved = await dbTransaction((db) => {
@@ -1372,7 +1318,7 @@ app.post('/api/admin/bot/start', writeLimiter, requireUser, requireAdmin, ah(asy
         return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     }
     clearPendingRestart(username);
-    const started = startUserBot(username, false);
+    const started = await startUserBot(username, false);
     if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
     if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     const saved = await dbTransaction((db) => { if (instances.has(username) && db[username]) db[username].running = true; });
@@ -1390,11 +1336,9 @@ app.post('/api/admin/bot/stop', writeLimiter, requireUser, requireAdmin, ah(asyn
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not save the account state. Try again.' });
     const inst = instances.get(username);
     if (inst && inst.child) {
-        inst.child.kill();
-        await new Promise(r => setTimeout(r, 1000));
-        if (inst.child.exitCode === null && inst.child.signalCode === null) {
-            try { inst.child.kill('SIGKILL'); } catch (e) {}
-        }
+        inst.stopRequested = true;
+        inst.status = 'stopping';
+        await stopWorker(inst.child);
         if (instances.get(username) === inst) instances.delete(username);
     }
     crashCounts.delete(username);
@@ -1412,7 +1356,7 @@ app.post('/api/admin/bot/restart', writeLimiter, requireUser, requireAdmin, ah(a
     if (instances.size >= MAX_INSTANCES && !instances.has(username)) {
         return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     }
-    const started = startUserBot(username, false, true);
+    const started = await startUserBot(username, false, true);
     if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
     if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
     const saved = await dbTransaction((db) => {
@@ -1461,11 +1405,9 @@ app.post('/api/admin/user/delete', writeLimiter, requireUser, requireAdmin, ah(a
 
     const inst = instances.get(username);
     if (inst && inst.child) {
-        inst.child.kill();
-        await new Promise(r => setTimeout(r, 1000));
-        if (inst.child.exitCode === null && inst.child.signalCode === null) {
-            try { inst.child.kill('SIGKILL'); } catch (e) {}
-        }
+        inst.stopRequested = true;
+        inst.status = 'stopping';
+        await stopWorker(inst.child);
         if (instances.get(username) === inst) instances.delete(username);
     }
     startingLock.delete(username);
@@ -2036,7 +1978,10 @@ app.listen(port, () => {
     }
     const runningUsers = Object.keys(db).filter(u => db[u].running);
     runningUsers.forEach((username, i) => {
-        setTimeout(() => {
+        setTimeout(async () => {
+            if (shuttingDown) return;
+            try { if (!readDB()[username]?.running) return; }
+            catch (err) { console.error('[Manager] DB unavailable during boot start:', err.message); return; }
             // More users marked running than MAX_INSTANCES — clear the flag for
             // the ones we can't start instead of stranding them as "running"
             // forever (they'd never restart on crash and only recover on reboot)
@@ -2046,7 +1991,7 @@ app.listen(port, () => {
                 return;
             }
             console.log(`[Manager] Auto-starting bot for: ${username}`);
-            try { startUserBot(username, false); }
+            try { await startUserBot(username, false); }
             catch (err) {
                 console.error(`[Manager] Auto-start of ${username} failed:`, err.message);
                 dbTransaction((db) => { if (db[username]) db[username].running = false; });

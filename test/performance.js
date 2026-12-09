@@ -54,6 +54,17 @@ const call = (store, method, ...args) => new Promise((resolve, reject) =>
             await call(store, 'touch', sid, { cookie: laterCookie });
             assert.equal(await call(store, 'get', sid), null, 'touch must not recreate revoked sessions');
             assert.equal(writes, 2);
+            const raceId = 'session-race-test';
+            const mutable = { user: { username: 'alice' }, cookie };
+            const first = call(store, 'set', raceId, mutable);
+            mutable.user.username = 'tampered';
+            const detached = await call(store, 'get', raceId);
+            assert.equal(detached.user.username, 'alice');
+            detached.user.username = 'changed';
+            assert.equal((await call(store, 'get', raceId)).user.username, 'alice');
+            await first;
+            const saved = JSON.parse(fs.readFileSync(path.join(temp, 'sessions', raceId + '.json'), 'utf8'));
+            assert.equal(saved.sess.user.username, 'alice');
         } finally { clearInterval(keep); }
         console.log('Performance regression checks passed: 1000 DB reads -> 1 file read; 100 unchanged touches -> 0 extra writes.');
     } finally {

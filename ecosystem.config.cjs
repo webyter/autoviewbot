@@ -6,6 +6,7 @@ module.exports = {
       cwd: '/home/ubuntu/autoviewbot',
       node_args: '--max-old-space-size=300',
       max_memory_restart: '450M',
+      kill_timeout: 12000,
       env: {
         PORT: '3000',
         NODE_ENV: 'production',
