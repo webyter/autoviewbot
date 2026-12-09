@@ -273,9 +273,11 @@ async function startUserBot(username, clearSession = false, force = false, phone
 
             switch (msg.type) {
                 case 'STATUS':
+                    if (inst.status === 'stopping') break;
                     inst.status = msg.status;
                     if (msg.status === 'online' || msg.status === 'connecting') inst.retryAt = null;
-                    if (msg.status === 'offline' || msg.status === 'connecting') {
+                    if (msg.status === 'connecting' && msg.newAttempt) inst.connectionStartedAt = Date.now();
+                    if (msg.status === 'offline' || (msg.status === 'connecting' && msg.newAttempt)) {
                         inst.qr = null;
                         inst.qrDataUrl = null;
                         inst.pairingCode = null;
@@ -307,7 +309,7 @@ async function startUserBot(username, clearSession = false, force = false, phone
                     if (Number.isFinite(msg.rss) && Number.isFinite(msg.heapUsed)) inst.metrics = { rss: msg.rss, heapUsed: msg.heapUsed, cpuPercent: Number.isFinite(msg.cpuPercent) ? msg.cpuPercent : null, at: Date.now() };
                     break;
                 case 'QR':
-                    if (inst.phoneNumber || inst.status === 'online' || inst.qr === msg.qr) break;
+                    if (inst.phoneNumber || ['online','stopping','stopped'].includes(inst.status) || typeof msg.qr !== 'string' || !msg.qr || inst.qr === msg.qr) break;
                     inst.errorMsg = null;
                     inst.status = 'connecting';
                     inst.qr = msg.qr;
@@ -316,14 +318,19 @@ async function startUserBot(username, clearSession = false, force = false, phone
                     lastQrCache.set(username, { qr: msg.qr, qrDataUrl: null });
                     // High error correction + a real quiet zone: the centre logo
                     // and rounded container must not stop scanners reading it.
-                    QRCode.toDataURL(msg.qr, { width: 560, margin: 4, errorCorrectionLevel: 'H' }).then(url => {
+                    console.log(`[Manager] QR ready for ${username}`);
+                    inst.qrRenderPromise = QRCode.toDataURL(msg.qr, { width: 560, margin: 4, errorCorrectionLevel: 'H' });
+                    inst.qrRenderPromise.then(url => {
                         // Only commit if this QR is still the current one —
                         // a stale callback must not overwrite a newer QR
                         const current = instances.get(username);
-                        if (current && current.qr === msg.qr) current.qrDataUrl = url;
+                        if (current === inst && current.qr === msg.qr && current.status === 'connecting') current.qrDataUrl = url;
                         const cached = lastQrCache.get(username);
                         if (cached && cached.qr === msg.qr) cached.qrDataUrl = url;
-                    }).catch(e => console.error('[Manager] QR generation error:', e.message));
+                    }).catch(e => {
+                        console.error('[Manager] QR generation error:', e.message);
+                        if (instances.get(username) === inst && inst.qr === msg.qr) inst.qrRenderPromise = null;
+                    });
                     break;
                 case 'PP_URL':
                     inst.ppUrl = msg.url;
@@ -540,6 +547,7 @@ async function startUserBot(username, clearSession = false, force = false, phone
         instances.set(username, {
             child,
             status: "starting",
+            connectionStartedAt: Date.now(),
             pairingStartedAt: phoneNumber ? Date.now() : null,
             qr: null,
             qrDataUrl: null,

@@ -689,7 +689,7 @@ async function start() {
     // Announce life immediately — prevents the manager's startup watchdog
     // from killing a slow-but-healthy worker (overloaded host, session-less
     // account waiting for its first QR, slow WA version fetch, ...)
-    sendToParent({ type: 'STATUS', status: 'connecting' });
+    sendToParent({ type: 'STATUS', status: 'connecting', newAttempt: true });
     clearTimeout(startingTimer);
     startingTimer = setTimeout(() => { starting = false; }, 90000);
 

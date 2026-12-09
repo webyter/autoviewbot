@@ -125,6 +125,7 @@ function setStatus(status = 'unknown') {
   const pending = connectionRequestPending || ['connecting', 'pairing', 'reconnecting', 'disconnecting'].includes(normalized);
 
   if (connected) {
+    if ($('cancel-qr')) $('cancel-qr').hidden = true;
     try {
       localStorage.setItem('wa_status', 'connected');
       document.documentElement.classList.add('is-connected');
@@ -399,9 +400,20 @@ async function refresh() {
   refreshing = true;
   try {
     const data = await api('/api/session');
+    if ($('dashboard').hidden) return;
     refreshError = '';
     nextPollAt = Date.now() + (['connecting', 'pairing', 'qr', 'reconnecting', 'disconnecting'].includes(data.status) ? 3000 : data.status === 'connected' ? 15000 : 18000);
+    if (data.qr && !connectionRequestPending) {
+      hidePairingPanel();
+      setConnectionMethod('qr');
+    }
     setStatus(data.status);
+    const copy = $('qr-status-copy');
+    const cooling = data.retryAt > Date.now();
+    const waiting = ['connecting','reconnecting','pairing','disconnecting','stopping'].includes(data.status);
+    if (copy) copy.textContent = data.error ? data.error + (cooling ? ` Retry in ${Math.ceil((data.retryAt - Date.now()) / 1000)}s.` : '') : data.status === 'connecting' ? 'Waiting for WhatsApp to send a QR code…' : data.status === 'reconnecting' ? 'Connection interrupted. Waiting to reconnect…' : data.status === 'pairing' ? 'A phone-number pairing request is active. Cancel it before starting a new QR request.' : 'Generate a secure QR code and scan it from Linked Devices.';
+    if ($('cancel-qr')) $('cancel-qr').hidden = !waiting && !cooling;
+    if (cooling) $('generate-qr').disabled = true;
     renderLinkedAccount(data.linkedAccount);
     updateRentalStatus(data);
     loadNotifications();
@@ -451,7 +463,9 @@ async function refresh() {
           clearQr();
           show('Could not display the QR code. Request a new one.', true);
         };
-        qrRevision = data.qrRevision || null;
+        if ($('dashboard').hidden || connectionRequestPending) return;
+        if (typeof qr.dataUrl !== 'string' || !qr.dataUrl.startsWith('data:image/png;base64,')) throw new Error('Invalid QR image received.');
+        qrRevision = qr.revision || data.qrRevision || null;
         $('qr').src = qr.dataUrl;
         $('qr').hidden = false;
         $('qr-wrap').hidden = false;
@@ -459,6 +473,7 @@ async function refresh() {
       } catch (error) {
         if (error.status !== 404) throw error;
         clearQr();
+        if ($('qr-status-copy')) $('qr-status-copy').textContent = 'QR code is changing. Waiting for the next code…';
       }
     } else if (!pairingMode) {
       clearQr();
@@ -521,6 +536,8 @@ async function submitLogin() {
 async function requestConnection(phoneNumber) {
   if (connectionRequestPending) return;
   connectionRequestPending = true;
+  nextPollAt = 0;
+  if (!phoneNumber && $('qr-status-copy')) $('qr-status-copy').textContent = 'Requesting a QR code…';
   for (const id of ['connect', 'generate-qr', 'refresh-qr']) $(id).disabled = true;
   try {
     if (phoneNumber) {
@@ -538,6 +555,7 @@ async function requestConnection(phoneNumber) {
     show(friendlyError(error), true);
   } finally {
     connectionRequestPending = false;
+    nextPollAt = 0;
     await refresh().catch(() => {});
   }
 }
@@ -693,6 +711,7 @@ $('refresh-qr').addEventListener('click', async () => {
   await requestConnection(null);
 });
 $('disconnect').addEventListener('click', disconnectSession);
+$('cancel-qr')?.addEventListener('click', disconnectSession);
 
 const saveSettingsButton = document.getElementById('save-settings');
 if (saveSettingsButton) saveSettingsButton.addEventListener('click', saveSettings);

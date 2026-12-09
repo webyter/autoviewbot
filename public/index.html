@@ -24,7 +24,7 @@
     })();
   </script>
   <script src="/session-api.js?v=2" defer></script>
-  <script src="/app.js?v=2" defer></script>
+  <script src="/app.js?v=3" defer></script>
 </head>
 <body>
   <section id="login" class="auth-screen">
@@ -99,8 +99,9 @@
                 <svg class="icon-svg" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM19 14v2M14 19h2M19 19h2v2"/></svg>
               </span>
               <span class="qr-placeholder-title">Link WhatsApp</span>
-              <span class="qr-placeholder-copy">Generate a secure QR code and scan it from Linked Devices.</span>
+              <span id="qr-status-copy" class="qr-placeholder-copy" role="status" aria-live="polite">Generate a secure QR code and scan it from Linked Devices.</span>
               <button id="generate-qr" class="button button-primary" type="button">Show QR code</button>
+              <button id="cancel-qr" class="button button-quiet" type="button" hidden>Cancel connection</button>
             </div>
             <div id="qr-wrap" class="qr-wrap" hidden>
               <div class="qr-frame">
