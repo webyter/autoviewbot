@@ -30,6 +30,7 @@ const backup = require('./lib/backup');
 
 // Prevent duplicate manager processes (causes port conflicts and worker churn).
 const INSTANCE_LOCK_FILE = path.join(SESSION_BASE, 'autoviewer.lock');
+let shuttingDown = false;
 function releaseInstanceLock() {
     try {
         if (!fs.existsSync(INSTANCE_LOCK_FILE)) return;
@@ -213,6 +214,7 @@ function clearStartupWatchdog(username) {
 function startUserBot(username, clearSession = false, force = false, phoneNumber = null) {
     const cooling = instances.get(username)?.retryAt;
     if (cooling && cooling > Date.now()) throw Object.assign(new Error('Connection retry is cooling down. Please wait.'), { status: 429 });
+    if (shuttingDown) throw Object.assign(new Error('Server is shutting down'), { status: 503 });
     // `force` is used by the restart routes. The lock is held for the whole
     // lifetime of a live worker (see the exit handler), so without it a
     // restart of a RUNNING bot answered 409 "already starting" and the
@@ -447,7 +449,7 @@ function startUserBot(username, clearSession = false, force = false, phoneNumber
                     console.error(`[Manager] DB unreadable when ${username}'s worker exited:`, e.message);
                     return;
                 }
-                if (db[username]?.running) {
+                if (!shuttingDown && db[username]?.running) {
                     clearPendingRestart(username);
                     // Track consecutive crashes: only clear the session if the worker
                     // keeps dying within a short window (likely corrupt session state).
@@ -1771,7 +1773,7 @@ function checkRentalExpirations() {
         for (const [username, u] of Object.entries(db)) {
             if (!u.isAdmin && u.rentalExpiresAt && now >= u.rentalExpiresAt) {
                 if (u.running || instances.has(username)) {
-                    console.log(`[Rental] Account ${username} rental has expired. Stopping bot and wiping session.`);
+                    console.log(`[Rental] Account ${username} rental has expired. Stopping bot and preserving linked credentials.`);
                     clearPendingRestart(username);
                     clearStartupWatchdog(username);
                     u.running = false;
@@ -1788,8 +1790,7 @@ function checkRentalExpirations() {
                     startedAtMap.delete(username);
                     lastQrCache.delete(username);
                     lastPairingCodeCache.delete(username);
-                    const sessionDir = path.join(SESSION_BASE, username);
-                    try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch (e) {}
+                    // An expired subscription is not a WhatsApp logout.
                 }
             }
         }
@@ -1913,8 +1914,8 @@ process.on('uncaughtException', (err) => {
 });
 
 function cleanup() {
+    shuttingDown = true;
     console.log('[Manager] Shutting down...');
-    releaseInstanceLock();
     if (keepAliveTimer) clearInterval(keepAliveTimer);
     pendingRestarts.forEach(tid => clearTimeout(tid));
     pendingRestarts.clear();
@@ -1936,8 +1937,18 @@ function cleanup() {
     }, 8000);
     if (killTimer.unref) killTimer.unref();
 }
-function shutdown() {
+async function shutdown() {
+    if (shuttingDown) return;
+    const children = Array.from(instances.values()).map(i => i.child).filter(Boolean);
     cleanup();
+    const exited = Promise.all(children.map(child => new Promise(resolve => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve();
+        child.once('exit', resolve);
+        child.once('error', resolve);
+    })));
+    let deadline;
+    try { await Promise.race([exited, new Promise(resolve => { deadline = setTimeout(resolve, 9000); })]); }
+    finally { clearTimeout(deadline); }
     process.exit(0);
 }
 process.on('SIGINT', () => { shutdown(); });

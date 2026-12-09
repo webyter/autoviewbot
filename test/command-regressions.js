@@ -114,5 +114,33 @@ async function test(name, fn) { await fn(); passed++; console.log(`  ok ${name}`
         assert.strictEqual(f.files.length, 1);
         assert.ok(f.files.every(file => !fs.existsSync(file)));
     });
+    await test('phone identity does not authorize suffixes or unresolved LIDs', async () => {
+        const { samePhone, participantSucceeded } = require('../lib/command-access');
+        assert.equal(samePhone('0550001122', '+233550001122'), true);
+        assert.equal(samePhone('15550000002', '5550000002'), false);
+        assert.equal(samePhone('15550000002', '15550000002@lid'), false);
+        assert.equal(participantSucceeded([{status: 200}]), true);
+        assert.equal(participantSucceeded([{status: '403'}]), false);
+        assert.equal(participantSucceeded(undefined), false);
+        const f = fixture(); f.settings.admins = ['50000002'];
+        await f.run('.avv on', { key: { fromMe: false, participant: contact } });
+        assert.equal(f.settings.antivv, false);
+        assert.equal(f.updates.length, 0);
+        f.settings.admins = ['15550000002'];
+        await f.run('.avv on', { key: { fromMe: false, participant: '15550000002@lid' } });
+        assert.equal(f.updates.length, 0);
+    });
+    await test('public users cannot retrieve private settings', async () => {
+        const f = fixture();
+        await f.run('.settings', { key: { fromMe: false, participant: contact } });
+        assert.equal(f.sent.length, 0);
+    });
+    await test('prefix alias validates input and persists canonical setting', async () => {
+        const f = fixture();
+        await f.run('.commandprefix ##');
+        assert.equal(f.settings.commandPrefix, '##');
+        await f.run('##prefix abc');
+        assert.equal(f.settings.commandPrefix, '##');
+    });
     console.log(`\n${passed} passed, 0 failed`);
 })().catch(err => { console.error(err); process.exitCode = 1; });

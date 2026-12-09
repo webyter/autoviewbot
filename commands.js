@@ -9,6 +9,8 @@
 // GitHub settings keys are translated to the VPS schema via a Proxy
 // (chatai→autoreply, antidelete→antideleteMsg).
 
+const { phoneNumber, samePhone, participantSucceeded } = require('./lib/command-access');
+
 module.exports = function makeHandleOwnerCommand(deps) {
     const { sendToParent, loadBaileys, getCurrentSocket, getProto, getStatusStore, getMsgStore, getOwnerJid, clearHistory, historyKey, markStatusAsViewed } = deps;
 
@@ -63,20 +65,8 @@ module.exports = function makeHandleOwnerCommand(deps) {
         get(_, k) { const p = deps.getProto(); return p ? p[k] : undefined; }
     });
 
-const normNum = (n) => {
-    let d = String(n || '').replace(/\D/g, '');
-    if (d.startsWith('00233')) d = d.slice(2);
-    if (d.startsWith('233')) d = d.slice(3);
-    else if (d.startsWith('0')) d = d.slice(1);
-    return d;
-};
 const digitsOf = (s) => String(s || '').replace(/\D/g, '');
-const numMatch = (a, b) => {
-    const x = normNum(a), y = normNum(b);
-    if (!x || !y) return false;
-    if (x === y) return true;
-    return (x.length >= 6 && y.length >= 6) && (x.endsWith(y) || y.endsWith(x));
-};
+const numMatch = samePhone;
 
 // Sender's bare number: group participant for groups, chat jid for DMs.
 // LID-aware: on LID accounts the raw jid's digits are NOT the phone number,
@@ -97,11 +87,12 @@ async function senderNumber(m, jid) {
             const res = sock?.signalRepository?.lidMapping?.getPNForLID
                 ? await sock.signalRepository.lidMapping.getPNForLID(src).catch(() => null)
                 : null;
-            if (res) return jidNormalizedUser(res).split('@')[0];
+            if (res && isPnUser(res)) return phoneNumber(jidNormalizedUser(res));
+            return '';
         }
-        return jidNormalizedUser(src).split('@')[0];
+        return isPnUser(src) ? phoneNumber(jidNormalizedUser(src)) : '';
     } catch {
-        return String(src).split('@')[0];
+        return phoneNumber(src);
     }
 }
 
@@ -135,10 +126,13 @@ async function mentionJidFor(sock, chatJid, rawJid, m) {
 }
 
 // Group admin checks (sender + bot itself).
-async function isGroupAdmin(sock, jid, num) {
+async function isGroupAdmin(sock, jid, m) {
     try {
+        const { jidNormalizedUser } = await loadBaileys();
+        const sender = m.key?.participant;
+        if (!sender || !jid.endsWith('@g.us')) return false;
         const meta = await sock.groupMetadata(jid);
-        const p = (meta?.participants || []).find(pt => numMatch(pt.id, num) || (pt.lid && numMatch(pt.lid, num)));
+        const p = (meta?.participants || []).find(pt => [pt.id, pt.lid, pt.phoneNumber].filter(Boolean).some(id => jidNormalizedUser(id) === jidNormalizedUser(sender)));
         return !!(p && (p.admin === 'admin' || p.admin === 'superadmin' || p.isSuperAdmin));
     } catch { return false; }
 }
@@ -147,10 +141,11 @@ async function botIsGroupAdmin(sock, jid) {
         const meta = await sock.groupMetadata(jid);
         // The bot's own jid is often a LID — match both the PN id and the
         // roster's lid entry before concluding it's not an admin.
-        const myIds = [sock.user?.id, sock.user?.lid].filter(Boolean);
+        const { jidNormalizedUser } = await loadBaileys();
+        const myIds = [sock.user?.id, sock.user?.lid].filter(Boolean).map(jidNormalizedUser);
         const isAdmin = (meta?.participants || []).some(pt =>
             [pt.id, pt.lid].filter(Boolean).some(jid2 =>
-                myIds.some(mine => mine && numMatch(jid2, mine))
+                myIds.includes(jidNormalizedUser(jid2))
             ) && (pt.admin === 'admin' || pt.admin === 'superadmin' || pt.isSuperAdmin)
         );
         return !!isAdmin;
@@ -351,9 +346,11 @@ async function handleOwnerCommand(sock, body, m, jid) {
     // admin-gated moderation commands — never the feature toggles. Without
     // this a stranger could flip .chatai/.antidelete/.autostatus off (or
     // .antilink/.groupadmin on) for the whole account from any group.
-    const OWNER_ONLY_CMDS = new Set(['admin', 'mode', 'prefix', 'commandprefix']);
+    const OWNER_ONLY_CMDS = new Set(['admin', 'mode', 'prefix', 'commandprefix', 'save', 'media', 'vv']);
+    if (!isOwner && OWNER_ONLY_CMDS.has(cmd)) return;
+    const PRIVATE_CMDS = new Set(['settings', 'setting', 'alive', 'viewstatus', 'viewstatuses', 'readstatus']);
     const PERSIST_CMDS = new Set(['allow', 'block', 'persona', 'chatai', 'autoreply', 'autostatus', 'statusreact', 'antidelete', 'antideletestatus', 'antitag', 'antitagstatus', 'antivv', 'avv', 'antilink', 'groupadmin', 'groupai', 'groupchatai', 'voicenotes', 'vn', 'prefix', 'commandprefix', 'presence', 'ghost', 'anticall', 'emojis', 'reactemojis']);
-    const publicMode = !isOwner && userSettings.mode === 'public' && !OWNER_ONLY_CMDS.has(cmd) && !PERSIST_CMDS.has(cmd);
+    const publicMode = !isOwner && userSettings.mode === 'public' && !OWNER_ONLY_CMDS.has(cmd) && !PERSIST_CMDS.has(cmd) && !PRIVATE_CMDS.has(cmd);
     // Group admins (not in the list) may only use group moderation commands.
     const MOD_CMDS = new Set(['kick', 'promote', 'demote', 'mute', 'unmute', 'tagall']);
     if (MOD_CMDS.has(cmd)) {
@@ -363,12 +360,12 @@ async function handleOwnerCommand(sock, body, m, jid) {
         // Moderation always needs group-admin rights from the SENDER (the
         // linked phone excepted). Public mode used to open .kick/.mute to
         // anyone in the group, since it bypasses the auth gate below.
-        if (!isOwner && !(await isGroupAdmin(sock, jid, senderNum))) {
+        if (!isOwner && !(await isGroupAdmin(sock, jid, m))) {
             return;
         }
     }
     if (!isOwner && !listedAdmin && !publicMode) {
-        const canMod = isGroup && MOD_CMDS.has(cmd) && await isGroupAdmin(sock, jid, senderNum);
+        const canMod = isGroup && MOD_CMDS.has(cmd) && await isGroupAdmin(sock, jid, m);
         if (!canMod) {
             // Unauthorized commands are ignored silently everywhere —
             // the bot never reveals itself or its command list to randos.
@@ -647,9 +644,11 @@ ${DIV}${FOOT}`);
             break;
         }
 
+        case 'commandprefix':
         case 'prefix': {
             if (!isOwner) return;
-            const newPfx = (parts[0] || '').trim().slice(0, 3);
+            const newPfx = (parts[0] || '').trim();
+            if (newPfx && !/^[!#$%&*+,.\/:;=?@^_~|\-]{1,3}$/.test(newPfx)) return reply('Use 1–3 punctuation characters as the command prefix.');
             if (!newPfx) return reply(
 `⚙️ *${fb('COMMAND PREFIX')}* is \`${userSettings.commandPrefix || '.'}\`
 ${DIV}
@@ -729,7 +728,7 @@ ${DIV}${FOOT}`);
         case 'allow':
         case 'block': {
             const action = (parts[0] || 'list').toLowerCase();
-            const num = digitsOf(parts.slice(1).join(' '));
+            const num = phoneNumber(parts.slice(1).join(' '));
             const list = Array.isArray(userSettings[cmd]) ? [...userSettings[cmd]] : [];
             const head = cmd === 'allow' ? '💬 ' + fb('ALLOW LIST') : '🚫 ' + fb('BLOCK LIST');
             if (action === 'add') {
@@ -823,7 +822,7 @@ ${DIV}${FOOT}`);
                 target = _statusStore.get(ctx.stanzaId);
             } else if (ctx?.participant) {
                 for (const v of _statusStore.values()) {
-                    if (v.participant && numMatch(v.participant, ctx.participant) && v.ts > latestTs) { target = v; latestTs = v.ts; }
+                    if (v.participant && jidNormalizedUser(v.participant) === jidNormalizedUser(ctx.participant) && v.ts > latestTs) { target = v; latestTs = v.ts; }
                 }
             } else {
                 for (const v of _statusStore.values()) {
@@ -1112,8 +1111,8 @@ _Remove:_ \`.admin del <number>\`
 ${DIV}${FOOT}`);
                 break;
             }
-            const num = (parts[1] || '').replace(/\D/g, '');
-            if ((action !== 'add' && action !== 'del') || !num || num.length < 6) {
+            const num = phoneNumber(parts.slice(1).join(' '));
+            if ((action !== 'add' && action !== 'del') || !num) {
                 // Owner-only command — show the list + usage instead of silence.
                 await reply(
 `*👑 ${fb('ADMIN LIST')}* (${list.length})
@@ -1136,6 +1135,8 @@ ${DIV}
 
 _${next.length} admin(s) total._
 ${DIV}${FOOT}`);
+            } else {
+                await reply(action === 'add' ? 'That number is already an administrator.' : 'That number is not on the administrator list.');
             }
             break;
         }
@@ -1175,7 +1176,8 @@ ${DIV}${FOOT}`);
                     const p = meta.participants.find(pp => (pp.id || '').split('@')[0] === n || (pp.lid || '').split('@')[0] === n);
                     return p?.id || t;
                 }) : targetJids;
-                await sock.groupParticipantsUpdate(jid, resolvedTargets, cmd === 'kick' ? 'remove' : cmd);
+                const result = await sock.groupParticipantsUpdate(jid, resolvedTargets, cmd === 'kick' ? 'remove' : cmd);
+                if (!participantSucceeded(result, resolvedTargets.length)) return reply('WhatsApp did not confirm all requested member changes. Check the group member list.');
                 await reply(
 `*✅ ${fb(cmd === 'kick' ? 'KICKED' : cmd === 'promote' ? 'PROMOTED' : 'DEMOTED')}*
 ${DIV}

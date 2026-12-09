@@ -589,7 +589,23 @@ async function saveAdminGroq() {
   }
 }
 
-$('refresh-users').addEventListener('click', loadUsers);
+let performanceLoading = false;
+async function loadPerformance() {
+  if (performanceLoading || document.hidden) return;
+  performanceLoading = true;
+  try {
+    const data = await api('/api/admin/performance');
+    $('resource-memory').textContent = Number.isFinite(data.totalRssMb) ? `${data.totalRssMb} MB` : '—';
+    $('resource-cpu').textContent = Number.isFinite(data.workers?.cpuPercent) ? `${data.workers.cpuPercent}%` : '—';
+    $('resource-workers').textContent = `${data.workers?.reported ?? 0}/${data.workers?.total ?? 0}`;
+  } catch {
+    for (const id of ['resource-memory', 'resource-cpu', 'resource-workers']) $(id).textContent = 'Unavailable';
+  } finally { performanceLoading = false; }
+}
+$('refresh-users').addEventListener('click', () => { loadUsers(); loadPerformance(); });
+setInterval(loadPerformance, 30000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadPerformance(); });
+loadPerformance();
 $('user-search').addEventListener('input', renderUsers);
 $('create-invite').addEventListener('click', createInvite);
 $('copy-invite').addEventListener('click', copyInvite);

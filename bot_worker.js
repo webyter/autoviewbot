@@ -597,6 +597,8 @@ let starting = false;
 let startingTimer = null;
 let reconnectTimer = null;
 let currentSocket = null;
+let shuttingDown = false;
+let pendingCredentialWrites = Promise.resolve();
 let _ownerJid = null;           // linked account's real PN jid (LID-safe), set in start()
 
 // Hoisted state that survives reconnect cycles
@@ -657,7 +659,7 @@ const cachePurgeTimer = setInterval(() => {
 cachePurgeTimer.unref();
 
 async function start() {
-    if (starting) return;
+    if (starting || shuttingDown) return;
     starting = true;
     // Announce life immediately — prevents the manager's startup watchdog
     // from killing a slow-but-healthy worker (overloaded host, session-less
@@ -815,9 +817,8 @@ async function start() {
         console.log('[Connection] Offline queue completed');
     });
 
-    let credentialWrites = Promise.resolve();
     sock.ev.on('creds.update', () => {
-        credentialWrites = credentialWrites.then(() => saveCreds()).catch(e => {
+        pendingCredentialWrites = pendingCredentialWrites.then(() => saveCreds()).catch(e => {
             console.error('Failed to save credentials:', e.message);
             sendToParent({ type: 'ERROR', code: 500, message: 'Could not save WhatsApp credentials. Check disk permissions and space.' });
         });
@@ -841,7 +842,7 @@ async function start() {
         if (connection === 'close') {
             pairingReadySocket = null;
             isPairingCodeRequested = false;
-            await credentialWrites;
+            await pendingCredentialWrites;
             if (currentSocket !== sock) return;
             clearTimeout(startingTimer);
             startingTimer = null;
@@ -920,7 +921,7 @@ async function start() {
                 process.exit(0);
             }
         } else if (connection === 'open') {
-            await credentialWrites;
+            await pendingCredentialWrites;
             if (currentSocket !== sock) return;
             pairingReadySocket = null;
             clearTimeout(startingTimer);
@@ -1321,10 +1322,7 @@ async function start() {
                         const senderOpJid = await resolveAuthorJid(sock, m.key) || senderAL;
                         const senderNumAL = (senderOpJid || '').split('@')[0].replace(/\D/g, '');
                         const adminListAL = Array.isArray(userSettings.admins) ? userSettings.admins : [];
-                        const isBotAdminSender = m.key.fromMe || adminListAL.some(n => {
-                            const clean = String(n || '').replace(/\D/g, '');
-                            return clean && (clean === senderNumAL || (clean.length >= 6 && senderNumAL.endsWith(clean)));
-                        });
+                        const isBotAdminSender = m.key.fromMe || adminListAL.some(n => require('./lib/command-access').samePhone(n, senderOpJid));
                         if (isBotAdminSender) {
                             if (isLink) console.log(`[AntiLink] Exempting bot owner/admin ${senderNumAL} from link check`);
                             continue;
@@ -1361,15 +1359,15 @@ async function start() {
             // 1c. Group Admin Tools (dot commands, reply/tag/number all work, gated by groupAdmin toggle)
             const rawTxtGA = m.message.conversation || m.message.extendedTextMessage?.text || '';
             const pfx = userSettings.commandPrefix || '.';
-            const hasAntiLinkCmd = new RegExp('^\\' + pfx + 'antilink\\b', 'i').test(rawTxtGA.trim()) || /^\.antilink\b/i.test(rawTxtGA.trim());
-            if (jid.endsWith('@g.us') && (userSettings.groupAdmin || hasAntiLinkCmd)) {
+            // Account-wide .antilink settings belong to the owner command engine.
+            if (jid.endsWith('@g.us') && userSettings.groupAdmin) {
                 const rawTxt = rawTxtGA;
                 const txt = rawTxt.trim();
                 const hasPfx = txt.startsWith(pfx) ? pfx : (txt.startsWith('.') ? '.' : null);
                 if (hasPfx) {
                     const args = txt.slice(hasPfx.length).split(/\s+/);
                     const cmd = args[0].toLowerCase();
-                    const groupCmds = new Set(['promote','demote','kick','remove','add','mute','unmute','invite','tagall','hidetag','antilink','requests','approve','reject','ephemeral','joinmode','addmode','desc','revoke','leave','rules']);
+                    const groupCmds = new Set(['promote','demote','kick','remove','add','mute','unmute','invite','tagall','hidetag','requests','approve','reject','ephemeral','joinmode','addmode','desc','revoke','leave','rules']);
                     if (groupCmds.has(cmd)) {
                         const ctx = m.message.extendedTextMessage?.contextInfo || {};
                         const getTarget = () => {
@@ -1398,23 +1396,17 @@ async function start() {
                             // .tagall, .kick) whenever the owner's phone wasn't in
                             // the group's admin roster.
                             if (isSenderAdminGA && isBotAdminGA) {
-                            if (cmd==='promote' && target) { await sock.groupParticipantsUpdate(jid, [targetOpJid], 'promote'); await sock.sendMessage(jid, {text: `✅ Promoted @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
-                            else if (cmd==='demote' && target) { await sock.groupParticipantsUpdate(jid, [targetOpJid], 'demote'); await sock.sendMessage(jid, {text: `✅ Demoted @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
-                            else if ((cmd==='kick'||cmd==='remove') && target) { await sock.groupParticipantsUpdate(jid, [targetOpJid], 'remove'); await sock.sendMessage(jid, {text: `✅ Removed @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
-                            else if (cmd==='add' && target) { await sock.groupParticipantsUpdate(jid, [targetOpJid], 'add'); await sock.sendMessage(jid, {text: `✅ Added @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
+                            if (cmd==='promote' && target) { if (!require('./lib/command-access').participantSucceeded(await sock.groupParticipantsUpdate(jid, [targetOpJid], 'promote'))) throw new Error('Member operation not confirmed'); await sock.sendMessage(jid, {text: `✅ Promoted @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
+                            else if (cmd==='demote' && target) { if (!require('./lib/command-access').participantSucceeded(await sock.groupParticipantsUpdate(jid, [targetOpJid], 'demote'))) throw new Error('Member operation not confirmed'); await sock.sendMessage(jid, {text: `✅ Demoted @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
+                            else if ((cmd==='kick'||cmd==='remove') && target) { if (!require('./lib/command-access').participantSucceeded(await sock.groupParticipantsUpdate(jid, [targetOpJid], 'remove'))) throw new Error('Member operation not confirmed'); await sock.sendMessage(jid, {text: `✅ Removed @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
+                            else if (cmd==='add' && target) { if (!require('./lib/command-access').participantSucceeded(await sock.groupParticipantsUpdate(jid, [targetOpJid], 'add'))) throw new Error('Member operation not confirmed'); await sock.sendMessage(jid, {text: `✅ Added @${targetPnGA.split('@')[0]}`, mentions:[targetPnGA]}); }
                             else if (cmd==='mute') { await sock.groupSettingUpdate(jid, 'announcement'); await sock.sendMessage(jid, {text: '🔒 Group muted (announcement)'}); }
                             else if (cmd==='unmute') { await sock.groupSettingUpdate(jid, 'not_announcement'); await sock.sendMessage(jid, {text: '🔓 Group unmuted'}); }
                             else if (cmd==='invite') { const code=await sock.groupInviteCode(jid); await sock.sendMessage(jid, {text: `https://chat.whatsapp.com/${code}`}); }
                             else if (cmd==='tagall') { const txtAll=metaGA.participants.map(p=>'@'+p.id.split('@')[0]).join(' '); await sock.sendMessage(jid, {text: txtAll, mentions: metaGA.participants.map(p=>p.id)}); }
                             else if (cmd==='hidetag' && args.slice(1).join(' ').trim()) { const txtH=args.slice(1).join(' '); await sock.sendMessage(jid, {text: txtH, mentions: metaGA.participants.map(p=>p.id)}); }
-                            else if (cmd==='antilink') {
-                                const sub=args[1]?.toLowerCase();
-                                if (sub==='on') { userSettings.antilink=true; sendToParent({ type: 'UPDATE_SETTINGS', changes: { antilink: true } }); await sock.sendMessage(jid,{text:'🔗 Anti-Link ON'});  }
-                                else if (sub==='off') { userSettings.antilink=false; sendToParent({ type: 'UPDATE_SETTINGS', changes: { antilink: false } }); await sock.sendMessage(jid,{text:'🔗 Anti-Link OFF'});  }
-                                else await sock.sendMessage(jid,{text:'Usage: .antilink on/off (also dashboard toggle)'});
-                            }
                             else if (cmd==='requests') {
-                                const pending = await sock.groupRequestParticipantsList(jid).catch(() => []);
+                                const pending = await sock.groupRequestParticipantsList(jid);
                                 if (!pending.length) { await sock.sendMessage(jid, { text: '✅ No pending join requests.' }); }
                                 else {
                                     const lines = pending.slice(0, 20).map(r => `• ${(r.jid||'').split('@')[0]}`).join('\n');
@@ -1484,7 +1476,11 @@ async function start() {
                             }
                             handledGA = true;
                             } // end admin-gated group command chain
-                        } catch(e){ console.error('[GroupAdmin] error', e.stack||e); }
+                        } catch(e){
+                            handledGA = true; // never execute a failed or ambiguous mutation twice
+                            console.error('[GroupAdmin] error', e.message);
+                            await sock.sendMessage(jid, { text: 'Group operation failed or could not be confirmed.' }).catch(() => {});
+                        }
                         // Only the admin-gated chain above consumes the command.
                         // When the sender or the bot lacks group-admin rights the
                         // message must fall through to the owner command engine
@@ -1808,7 +1804,9 @@ process.on('uncaughtException', (err) => {
     process.exit(1);
 });
 
-function shutdownWorker() {
+async function shutdownWorker() {
+    if (shuttingDown) return;
+    shuttingDown = true;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     clearPresence();
     // Persist the recovery cache before exiting so a restart does not lose
@@ -1817,9 +1815,12 @@ function shutdownWorker() {
     if (currentSocket) {
         // Close the connection WITHOUT logging out — the session stays valid
         // so the next start reconnects without needing a new QR scan.
-        try { currentSocket.ws?.close(); } catch {}
         try { currentSocket.ev?.removeAllListeners(); } catch {}
+        try { currentSocket.ws?.close(); } catch {}
     }
+    let timeout;
+    try { await Promise.race([pendingCredentialWrites, new Promise(resolve => { timeout = setTimeout(resolve, 5000); })]); }
+    finally { clearTimeout(timeout); }
     process.exit(0);
 }
 process.on('SIGTERM', () => {
