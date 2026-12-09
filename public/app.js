@@ -47,34 +47,7 @@ function updateConnectionMethodUI() {
   }
 }
 
-function readCookie(name) {
-  const m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/([.$?*|{}()[\]\\/+^])/g, '\\$1') + '=([^;]*)'));
-  return m ? decodeURIComponent(m[1]) : '';
-}
-
-async function api(path, options = {}) {
-  const method = String(options.method || 'GET').toUpperCase();
-  const headers = {
-    ...(options.body ? { 'content-type': 'application/json' } : {}),
-    ...options.headers,
-  };
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-    const csrf = readCookie('av_csrf');
-    if (csrf) headers['X-CSRF-Token'] = csrf;
-  }
-  const response = await fetch(path, { cache: 'no-store', credentials: 'same-origin', ...options, headers });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(data.error || data.message || `Request failed (${response.status})`);
-    error.status = response.status;
-    const retryAfter = response.headers.get('Retry-After');
-    const seconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : 0;
-    const dateDelay = retryAfter && !seconds ? Date.parse(retryAfter) - Date.now() : 0;
-    error.retryDelay = Math.max(0, seconds, Number.isFinite(dateDelay) ? dateDelay : 0);
-    throw error;
-  }
-  return data;
-}
+const api = window.sessionApi.api;
 
 function show(message, isError = false) {
   const toast = $('message');
@@ -107,6 +80,7 @@ function friendlyError(error) {
   if (status === 429) return error.retryDelay ? `Please wait ${Math.ceil(error.retryDelay / 1000)} seconds before trying again.` : 'Too many attempts just now. Wait a few minutes and try again.';
   if (status === 413) return 'That request was too large.';
   if (status === 403) return error?.message && error.message !== 'Request failed (403)' ? error.message : 'You do not have access to that.';
+  if (error?.code === 'COOKIE_TLS_REQUIRED') return error.message;
   if (status >= 500) return 'The server had a problem. Try again in a moment.';
   if (error?.name === 'TypeError') return 'Cannot reach the server. Check your connection and try again.';
   return error?.message || 'Something went wrong. Try again.';
@@ -506,14 +480,16 @@ async function refresh() {
   }
 }
 
-function signOut() {
+async function signOut() {
   try {
     localStorage.removeItem('wa_auth');
     localStorage.removeItem('wa_status');
     document.documentElement.classList.remove('is-auth', 'is-connected');
   } catch {}
-  api('/api/logout', { method: 'POST', body: '{}' }).catch(() => {});
   clearInterval(timer);
+  try { await api('/api/logout', { method: 'POST', body: '{}' }); }
+  catch (err) { if (err.status !== 401) { show(friendlyError(err), true); setAuthenticated(true); return; } }
+  window.sessionApi.reset();
   setAuthenticated(false);
 }
 

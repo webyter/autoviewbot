@@ -184,7 +184,14 @@ async function main() {
             headers: { 'Content-Type': 'application/json', 'Cookie': cookie2, 'X-CSRF-Token': 'deadbeefdeadbeefdeadbeefdeadbeef' },
             body: JSON.stringify({ feature: 'autoreply' })
         });
-        check('bad CSRF rejected', r.status === 403);
+        check('bad CSRF rejected', r.status === 403 && JSON.parse(r.body).code === 'CSRF_INVALID');
+        const bootstrap = await request('GET', `${BASE}/api/csrf`, { headers: { Cookie: cookie2 } });
+        const bootData = JSON.parse(bootstrap.body);
+        check('CSRF bootstrap returns existing authenticated token', bootstrap.status === 200 && bootData.token === tok2 && bootData.authenticated === true && !!bootData.context);
+        const poll = await request('GET', `${BASE}/api/public-settings`, { headers: { Cookie: cookie2 } });
+        check('ordinary polling cannot overwrite CSRF cookie', !csrf(poll));
+        const anonymousPoll = await request('GET', `${BASE}/api/public-settings`);
+        check('anonymous public poll does not create a session', !jar(anonymousPoll));
 
         r = await request('GET', `${BASE}/login`);
         const freshC = jar(r), freshTok = csrf(r);

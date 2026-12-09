@@ -42,21 +42,14 @@ form.addEventListener('submit', async (event) => {
 
   submit.disabled = true;
   try {
-    const csrf = (document.cookie.match(/(?:^|; )av_csrf=([^;]*)/) || [])[1];
-    const headers = { 'content-type': 'application/json' };
-    if (csrf) headers['X-CSRF-Token'] = decodeURIComponent(csrf);
-    const response = await fetch('/api/register', {
+    await window.sessionApi.api('/api/register', {
       method: 'POST',
-      credentials: 'same-origin',
-      headers,
       body: JSON.stringify({
         username: document.getElementById('register-username').value.trim(),
         password,
         invite: document.getElementById('register-invite').value.trim(),
       }),
     });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(result.error || result.message || `Registration failed (${response.status}).`);
     window.location.replace('/');
   } catch (error) {
     errorMessage.textContent = error.message;

@@ -630,49 +630,51 @@ app.use(session({
     }
 }));
 
-// Session-bound token. Server-rendered pages embed it: native forms (login,
-// register) submit it as a _csrf field, the dashboard/admin fetch wrappers
-// send it as an X-CSRF-Token header. SameSite=Lax cookies back this up.
-// The server-rendered pages used to embed this token in their HTML. The
-// static frontend has no server-side template, so the token is handed over as
-// a readable cookie instead (httpOnly:false — the SPA echoes it back as
-// X-CSRF-Token). Only routes that can actually need it mint one: health
-// probes and asset requests must not create a session file per hit.
+// Session-bound CSRF token. Only explicit page/bootstrap requests issue it.
 function handsOutCsrf(req) {
-    return req.path === '/' || req.path === '/index.html' ||
-        req.path === '/login' ||
-        req.path === '/register' || req.path === '/register.html' ||
-        req.path === '/admin' || req.path === '/admin.html' ||
-        req.path.startsWith('/api/');
+    return ['/','/index.html','/login','/register','/register.html','/admin','/admin.html','/api/csrf'].includes(req.path);
+}
+function issueCsrfCookie(req, res) {
+    res.cookie('av_csrf', req.session.csrf, {
+        secure: secureCookiesEnabled(), httpOnly: false, sameSite: 'lax',
+        path: '/', maxAge: 24 * 60 * 60 * 1000
+    });
 }
 app.use((req, res, next) => {
-    if (handsOutCsrf(req) && !req.session.csrf) {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+        if (req.method !== 'GET' || !handsOutCsrf(req)) return next();
+        // No session cookie can be issued over an untrusted HTTP connection
+        // when Secure is required. Diagnose deployment rather than loop CSRF.
+        if (req.path === '/api/csrf' && secureCookiesEnabled() && !req.secure) {
+            return res.status(503).json({ code: 'COOKIE_TLS_REQUIRED', error: 'Secure session cookies require HTTPS. Check the reverse-proxy TLS and TRUST_PROXY configuration.' });
+        }
+        if (req.session.csrf) { issueCsrfCookie(req, res); return next(); }
         req.session.csrf = crypto.randomBytes(24).toString('hex');
-    }
-    if (req.session.csrf) {
-        res.cookie('av_csrf', req.session.csrf, {
-            secure: secureCookiesEnabled(),
-            httpOnly: false,
-            sameSite: 'lax',
-            path: '/',
-            maxAge: 24 * 60 * 60 * 1000
+        // Save before sending a bootstrap response, including streamed HTML.
+        return req.session.save(err => {
+            if (err) return res.status(503).json({ error: 'Could not initialize your session. Try again.' });
+            issueCsrfCookie(req, res);
+            next();
         });
     }
-    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
     const token = req.get('X-CSRF-Token') || (req.body && req.body._csrf) || '';
     const expected = req.session.csrf || '';
-    // Compare BUFFER lengths, not string lengths: a multibyte token can have
-    // the same .length but a different byte length, and timingSafeEqual throws
-    // a RangeError (-> 500) on a mismatch instead of rejecting the request.
     const tokenBuf = Buffer.from(typeof token === 'string' ? token : '');
     const expectedBuf = Buffer.from(typeof expected === 'string' ? expected : '');
     const ok = expectedBuf.length > 0 && tokenBuf.length === expectedBuf.length &&
         crypto.timingSafeEqual(tokenBuf, expectedBuf);
     if (!ok) {
-        if (req.path.startsWith('/api')) return res.status(403).json({ status: 'error', message: 'Bad CSRF token. Refresh the page and try again.' });
-        return res.status(403).json({ error: 'Session expired — please try again.' });
+        return res.status(403).json({ status: 'error', code: 'CSRF_INVALID', message: 'Your security token has expired or changed. Retry after refreshing your session.' });
     }
     next();
+});
+app.get('/api/csrf', (req, res) => {
+    // Opaque context for the browser to detect a session/account change.
+    // Never expose the HttpOnly session ID itself.
+    const context = crypto.createHmac('sha256', effectiveSecret)
+        .update('csrf-context:' + req.sessionID).digest('hex');
+    res.set('Cache-Control', 'no-store');
+    res.json({ token: req.session.csrf, context, authenticated: !!req.session.user });
 });
 
 function requireUser(req, res, next) {
@@ -1250,12 +1252,24 @@ app.post('/api/refresh-qr', writeLimiter, requireUser, ah(async (req, res) => {
 app.get('/logout', (req, res) => {
     res.redirect('/login');
 });
+function clearLoginCookies(res) {
+    const options = { path: '/', sameSite: 'lax', secure: secureCookiesEnabled() };
+    res.clearCookie('connect.sid', { ...options, httpOnly: true });
+    res.clearCookie('av_csrf', options);
+}
 app.post('/logout', (req, res) => {
-    req.session.destroy(() => res.redirect('/login'));
+    req.session.destroy(err => {
+        if (err) return res.status(503).json({ error: 'Could not sign out. Try again.' });
+        clearLoginCookies(res);
+        res.redirect('/login');
+    });
 });
-
 app.post('/api/logout', (req, res) => {
-    req.session.destroy(() => res.json({ ok: true }));
+    req.session.destroy(err => {
+        if (err) return res.status(503).json({ error: 'Could not sign out. Try again.' });
+        clearLoginCookies(res);
+        res.json({ ok: true });
+    });
 });
 
 function adminTarget(req) {

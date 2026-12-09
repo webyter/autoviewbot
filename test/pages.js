@@ -38,7 +38,7 @@ function extractScripts(html) {
 
 (async () => {
     console.log('\nrendered page scripts (dashboard / admin / login / register)');
-    for (const file of ['app.js', 'admin.js', 'register.js']) {
+    for (const file of ['session-api.js', 'app.js', 'admin.js', 'register.js']) {
         t(`${file} parses`, () => new vm.Script(fs.readFileSync(path.join(ROOT, 'public', file), 'utf8'), { filename: file }));
     }
     for (const file of ['index.html', 'admin.html', 'register.html']) {

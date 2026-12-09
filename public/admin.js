@@ -4,35 +4,7 @@ const $ = (id) => document.getElementById(id);
 let users = [];
 let toastTimer;
 
-function readCookie(name) {
-  const m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/([.$?*|{}()[\]\\/+^])/g, '\\$1') + '=([^;]*)'));
-  return m ? decodeURIComponent(m[1]) : '';
-}
-
-async function api(path, options = {}) {
-  const method = String(options.method || 'GET').toUpperCase();
-  const headers = {
-    ...(options.body ? { 'content-type': 'application/json' } : {}),
-    ...options.headers,
-  };
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-    const csrf = readCookie('av_csrf');
-    if (csrf) headers['X-CSRF-Token'] = csrf;
-  }
-  const response = await fetch(path, {
-    cache: 'no-store',
-    credentials: 'same-origin',
-    ...options,
-    headers,
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(data.error || data.message || `Request failed (${response.status})`);
-    error.status = response.status;
-    throw error;
-  }
-  return data;
-}
+const api = window.sessionApi.api;
 
 function show(message, isError = false) {
   const toast = $('admin-message');
