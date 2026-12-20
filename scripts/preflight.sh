@@ -18,19 +18,6 @@ caution() { printf '  \033[33m!\033[0m %s\n' "$1"; warn=$((warn+1)); }
 error() { printf '  \033[31m✗\033[0m %s\n' "$1"; fail=$((fail+1)); }
 section() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
-# Read a setting the way the app does: the process environment wins, and .env
-# is the fallback (dotenv does NOT override an existing variable).
-ENV_FILE="${ENV_FILE:-$APP_DIR/.env}"
-envval() {
-  local key="$1" val
-  val="$(printenv "$key" 2>/dev/null || true)"
-  if [ -n "$val" ]; then printf '%s' "$val"; return; fi
-  if [ -f "$ENV_FILE" ]; then
-    val="$(sed -n "s/^${key}=//p" "$ENV_FILE" | tail -1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//')"
-    printf '%s' "$val"
-  fi
-}
-
 section "Runtime"
 if command -v node >/dev/null 2>&1; then
   v="$(node -v)"
@@ -46,14 +33,32 @@ else
 fi
 
 section "Configuration"
-SESSION_DIR_ABS="$(envval SESSION_DIR)"; [ -n "$SESSION_DIR_ABS" ] || SESSION_DIR_ABS="$APP_DIR/session"
+# Load the application's exact dotenv and proxy rules once. Secret values
+# stay inside Node. NUL separation avoids evaluating any configuration as shell.
+mapfile -d '' -t settings < <(CONFIG_ENV_FILES="${ENV_FILE:-${CONFIG_ENV_FILES:-}}" node <<'NODE'
+require('./config');
+const { trustProxy, secureCookiesEnabled } = require('./lib/proxy-config');
+const { getGroqStatus } = require('./lib/groqAI');
+const env = process.env;
+for (const value of [
+  require('path').resolve(env.SESSION_DIR || 'session'), !!env.SESSION_SECRET,
+  getGroqStatus().configured, !!env.PUBLIC_URL, !!env.INVITE_CODE,
+  env.PORT || 3000, trustProxy() || 0, secureCookiesEnabled(), env.COOKIE_SECURE || ''
+]) process.stdout.write(String(value) + '\0');
+NODE
+)
+if [ "${#settings[@]}" -ne 9 ]; then
+  error "Could not read application configuration"
+  exit 1
+fi
+SESSION_DIR_ABS="${settings[0]}"
 if [ -d "$SESSION_DIR_ABS" ]; then
   pass "session dir exists: $SESSION_DIR_ABS"
   if [ -w "$SESSION_DIR_ABS" ]; then pass "session dir is writable"; else error "session dir is NOT writable"; fi
 else
   error "session dir missing: $SESSION_DIR_ABS (must be a persistent disk)"
 fi
-if [ -n "$(envval SESSION_SECRET)" ]; then
+if [ "${settings[1]}" = true ]; then
   pass "SESSION_SECRET is set"
 else
   if [ -f "$SESSION_DIR_ABS/.session_secret" ]; then
@@ -62,38 +67,35 @@ else
     error "SESSION_SECRET not set (and none persisted) — sessions will not survive a restart"
   fi
 fi
-if [ -n "$(envval GROQ_API_KEY)" ]; then
-  pass "GROQ_API_KEY set (your own key)"
+if [ "${settings[2]}" = true ]; then
+  pass "Groq key configured"
 else
-  caution "GROQ_API_KEY not set — ChatAI and voice-note transcription stay off"
+  caution "Groq key missing or too short — ChatAI and voice-note transcription stay off"
 fi
-if [ -n "$(envval PUBLIC_URL)" ]; then pass "PUBLIC_URL set: $(envval PUBLIC_URL)"; else caution "PUBLIC_URL not set — invite links fall back to the request host"; fi
-if [ -n "$(envval INVITE_CODE)" ] || [ -f "$SESSION_DIR_ABS/invites.json" ]; then
+if [ "${settings[3]}" = true ]; then pass "PUBLIC_URL set"; else caution "PUBLIC_URL not set — invite links fall back to the request host"; fi
+if [ "${settings[4]}" = true ] || [ -f "$SESSION_DIR_ABS/invites.json" ]; then
   pass "registration codes configured"
 else
   caution "no registration codes — new signups are closed (first account = admin)"
 fi
 
 section "Network / TLS"
-PORT_ABS="$(envval PORT)"; [ -n "$PORT_ABS" ] || PORT_ABS=3000
+PORT_ABS="${settings[5]}"
 if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ":$PORT_ABS "; then
   pass "port $PORT_ABS is in use (service already running)"
 else
   caution "port $PORT_ABS is free"
 fi
-TRUST_PROXY_ABS="$(envval TRUST_PROXY)"; [ -n "$TRUST_PROXY_ABS" ] || TRUST_PROXY_ABS=1
+TRUST_PROXY_ABS="${settings[6]}"
 if [ "$TRUST_PROXY_ABS" = "0" ]; then
   caution "TRUST_PROXY=0 — only correct when the app is exposed directly"
 else
   pass "TRUST_PROXY=$TRUST_PROXY_ABS (proxy hops trusted)"
 fi
-COOKIE="$(envval COOKIE_SECURE)"
-if [ -z "$COOKIE" ]; then
-  if [ "$(envval NODE_ENV)" = "production" ]; then pass "session cookie: secure (NODE_ENV=production)"; else pass "session cookie: insecure (development)"; fi
-elif [ "$COOKIE" = "true" ]; then
+if [ "${settings[7]}" = true ]; then
   pass "session cookie: secure"
 else
-  caution "session cookie: NOT secure — use only over plain HTTP (a secure cookie is dropped over http:// and login loops)"
+  caution "session cookie: NOT secure — use only over plain HTTP"
 fi
 
 section "Service"
@@ -117,7 +119,7 @@ if command -v systemctl >/dev/null 2>&1 && printf '%s' "$UNITS" | grep -q "autov
     *COOKIE_SECURE=false*) caution "service cookie setting: NOT secure (fine over plain HTTP, wrong behind TLS)" ;;
     *NODE_ENV=production*)
         # The unit sets NODE_ENV=production; COOKIE_SECURE may come from .env.
-        if [ "$(envval COOKIE_SECURE)" = "false" ]; then
+        if [ "${settings[8],,}" = "false" ]; then
           caution "service cookie setting: NOT secure (NODE_ENV=production, but COOKIE_SECURE=false in .env)"
         else
           pass "service cookie setting: secure (NODE_ENV=production)"
@@ -149,19 +151,8 @@ elif command -v pm2 >/dev/null 2>&1 && pm2 jlist 2>/dev/null | grep -q '"name":"
       error "health endpoint did not respond on port $PORT_ABS"
     fi
   fi
-  CS="${COOKIE_SECURE:-$(envval COOKIE_SECURE)}"
-  if [ "$CS" = "true" ]; then pass "session cookie: secure"
-  elif [ "$CS" = "false" ]; then caution "session cookie: NOT secure (fine over plain HTTP, wrong behind TLS)"
-  elif [ "$(envval NODE_ENV)" = "production" ]; then pass "session cookie: secure (NODE_ENV=production)"
-  else pass "session cookie: insecure (development)"; fi
 else
   caution "autoviewer service not installed"
-  # No service → judge the cookie from this shell's environment or .env.
-  CS="${COOKIE_SECURE:-$(envval COOKIE_SECURE)}"
-  if [ "$CS" = "true" ]; then pass "session cookie: secure"
-  elif [ "$CS" = "false" ]; then caution "session cookie: NOT secure (fine over plain HTTP, wrong behind TLS)"
-  elif [ "$(envval NODE_ENV)" = "production" ]; then pass "session cookie: secure (NODE_ENV=production)"
-  else pass "session cookie: insecure (development)"; fi
 fi
 
 section "Duplicate instances"

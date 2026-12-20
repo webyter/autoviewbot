@@ -22,6 +22,20 @@ function t(name, fn) {
     catch (e) { console.error(`  FAIL ${name}: ${e.message}`); failed++; }
 }
 
+t('legacy settings reach workers without account secrets', () => {
+    const { workerSettingsPayload, DEFAULT_REACTIONS } = require('../lib/worker-settings');
+    const settings = workerSettingsPayload({
+        password: 'private', isAdmin: true, running: true,
+        antidelete: false, antideleteStatus: true, persona: 'Name: Ama.'
+    });
+    assert.deepStrictEqual(settings, {
+        antideleteMsg: false, antideleteStatus: true, persona: 'Name: Ama.',
+        botInstructions: 'Name: Ama.', reactEmojis: DEFAULT_REACTIONS.join(',')
+    });
+    assert.strictEqual(workerSettingsPayload({}).antideleteMsg, true);
+    assert.strictEqual(workerSettingsPayload({}).antideleteStatus, true);
+});
+
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'av-boot-'));
 process.env.AV_NO_AUTOSTART = '1';
 process.env.SESSION_DIR = tmp;
@@ -37,7 +51,9 @@ console.error = (...a) => logs.push(a.map(String).join(' '));
 
 let loadError = null;
 try {
-    require(path.join(ROOT, 'bot_worker.js'));
+    const createAccount = require(path.join(ROOT, 'bot_worker.js'));
+    const account = createAccount({ userId: 'boottest', send: msg => logs.push(JSON.stringify(msg)), exit() {} });
+    account.stop();
 } catch (e) {
     loadError = e;
 } finally {
@@ -57,8 +73,18 @@ t('no crash was reported during module evaluation', () => {
 });
 
 t('the module exposes the expected helpers on require', () => {
-    // require() returns {} for this module, but the module must have run.
-    assert.ok(logs.length >= 0);
+    assert.ok(fs.existsSync(path.join(tmp, 'boottest')));
+});
+
+t('session rotation never logs the session object', () => {
+    const events = [];
+    const output = { info: (...args) => events.push(args), warn: (...args) => events.push(args) };
+    require('../lib/session-log-guard')(output);
+    for (const label of ['Closing session:', 'Opening session:', 'Removing old closed session:']) output.info(label, { secret: true });
+    output.warn('Session already closed', { secret: true });
+    output.warn('connection warning', 42);
+    output.info('ready');
+    assert.deepStrictEqual(events, [['connection warning', 42], ['ready']]);
 });
 
 fs.rmSync(tmp, { recursive: true, force: true });

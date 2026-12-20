@@ -28,6 +28,11 @@ GROQ_API_KEY=gsk_your_key_here
 Resolution order (covered by `test/groq-key.js`):
 1. `GROQ_API_KEY` in the environment
 2. `GROQ_API_KEY` in `config.env` / `.env` (or the files in `CONFIG_ENV_FILES`)
+3. A key saved in the admin dashboard when neither environment source supplies one
+
+The dashboard shows whether a key is configured. It cannot reveal the saved
+key or replace an environment-managed key. Only administrators can run the
+Groq connection test.
 
 An empty or whitespace-only value counts as "not set" — without a key the AI
 features stay off and say so instead of failing silently.
@@ -114,8 +119,10 @@ Put a TLS-terminating reverse proxy (Caddy/nginx) in front of it and forward
 
 ## 5. First run
 
-1. Open `https://your-host/` and register — the **first account becomes the
-   platform admin**.
+1. Keep access private while you register at `https://your-host/`. The
+   **first account becomes an administrator without an invite**, even when
+   `INVITE_CODE` is set. Only list names you control in `ADMIN_USERNAMES`.
+   Confirm your administrator access before opening the site to others.
 2. Link the WhatsApp account: scan the QR on the dashboard.
 3. In the admin panel create invite codes for your users.
 
@@ -201,8 +208,8 @@ Alerts worth having:
 - [ ] TLS in front of the dashboard + `COOKIE_SECURE=true`
 - [ ] `TRUST_PROXY` set to the real number of proxy hops
 - [ ] `PUBLIC_URL` set (otherwise invite links use the request host)
-- [ ] `ADMIN_USERNAMES` set; `INVITE_CODE` managed in the admin panel
-- [ ] `session/` on a persistent, backed-up disk with `0600` permissions
+- [ ] First administrator registered privately and invite codes reviewed
+- [ ] `session/` on a persistent, backed-up disk with directory mode `0700` and private files mode `0600`
 - [ ] Registration closed (no `INVITE_CODE` and no admin codes) unless wanted
 - [ ] Log retention configured in journald (`journalctl --vacuum-time=14d`)
 - [ ] Backups scheduled (cron → `scripts/backup.sh`) and a restore rehearsed
@@ -226,7 +233,7 @@ code.
 | Symptom | Cause / fix |
 | --- | --- |
 | Dashboard logs out immediately | `secure` cookie over plain HTTP → set `COOKIE_SECURE=false`, or serve over HTTPS. |
-| "Another autoviewer instance is already running" | A second manager is alive. `pgrep -af autoviewer` and stop the stray one — the lock file is `session/autoviewer.lock`. |
+| "Manager lock exists" | Check for a second manager or a stale PID file. `pgrep -af autoviewer` and stop the stray one — the lock file is `session/autoviewer.lock`. |
 | Bot shows `stopped` | The account was logged out; open the dashboard and re-scan the QR. |
 | ChatAI replies with an error | Wrong model for your key → set `GROQ_MODEL` (e.g. `openai/gpt-oss-120b`) or check `GET /api/groq-test`. |
 | Service restarts in a loop | `journalctl -u autoviewer -n 50` — a code crash no longer wipes sessions, so the account stays linked. |

@@ -7,14 +7,21 @@ let refreshing = false;
 let nextPollAt = 0;
 let notificationPollAt = 0;
 let notificationsLoading = false;
+let notificationRevision = 0;
 let qrRevision = null;
 let settingsDirty = false;
+// Save only controls edited here. Other settings can change via WhatsApp
+// commands or another dashboard between polls.
+const edits = new Map();
 let refreshError = '';
 let settingsSaveTimer;
 let settingsSaving = false;
 let settingsSaveQueued = false;
 let settingsRevision = 0;
-let pairingMode = false;
+let connection = {};
+let countdownTimer;
+let connectionRevision = 0;
+let refreshQueued = false;
 let currentConnectionMethod = 'qr';
 let connectionRequestPending = false;
 try {
@@ -31,20 +38,17 @@ function setConnectionMethod(method) {
 }
 
 function updateConnectionMethodUI() {
-  const section = $('connection-section');
-  const qrTab = $('switch-method-qr');
-  const pairingTab = $('switch-method-pairing');
-  if (!section) return;
-
-  section.setAttribute('data-conn-method', currentConnectionMethod);
-
-  if (qrTab && pairingTab) {
-    const isQr = currentConnectionMethod === 'qr';
-    qrTab.classList.toggle('active', isQr);
-    qrTab.setAttribute('aria-selected', isQr ? 'true' : 'false');
-    pairingTab.classList.toggle('active', !isQr);
-    pairingTab.setAttribute('aria-selected', !isQr ? 'true' : 'false');
+  const isQr = currentConnectionMethod === 'qr';
+  for (const method of ['qr', 'pairing']) {
+    const active = method === currentConnectionMethod;
+    const tab = $('switch-method-' + method);
+    tab.setAttribute('aria-selected', String(active));
+    tab.tabIndex = active ? 0 : -1;
   }
+  $('connection-step').textContent = isQr
+    ? 'Scan the QR code shown here.'
+    : 'Tap Link with phone number and enter the pairing code.';
+  renderConnection();
 }
 
 const api = window.sessionApi.api;
@@ -58,15 +62,22 @@ function show(message, isError = false) {
   toastTimer = setTimeout(() => toast.classList.remove('visible'), 3600);
 }
 
+function saveStatus(text, failed = false) {
+  $('save-status').textContent = text;
+  $('save-status').classList.toggle('error', failed);
+}
+
 function markDirty() {
+  saveStatus('Unsaved changes');
   settingsRevision += 1;
   settingsDirty = true;
   const button = document.getElementById('save-settings');
   if (button) button.disabled = false;
 }
 
-function queueAutoSave(delay = 400) {
+function queueAutoSave(key, delay = 400) {
   markDirty();
+  edits.set(key, settingsRevision);
   clearTimeout(settingsSaveTimer);
   settingsSaveTimer = setTimeout(() => {
     settingsSaveTimer = null;
@@ -86,32 +97,95 @@ function friendlyError(error) {
   return error?.message || 'Something went wrong. Try again.';
 }
 
+let deviceRevision = 0;
+async function loadDevices() {
+  const revision = ++deviceRevision;
+  const list = $('device-list');
+  $('revoke-others').hidden = true;
+  list.textContent = 'Loading browsers…';
+  try {
+    const { sessions } = await api('/api/sessions');
+    if (revision !== deviceRevision) return;
+    list.replaceChildren();
+    for (const device of sessions) {
+      const row = document.createElement('div');
+      row.className = 'row device-row';
+      const text = document.createElement('span');
+      text.className = 'row-text';
+      const title = document.createElement('strong');
+      const ua = device.ua || '';
+      const browser = /Edg/.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' :
+        /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : 'Browser';
+      const system = ua.match(/iPhone|iPad|Android|Windows|Macintosh|Linux/i)?.[0];
+      title.textContent = [browser, system, device.current && 'This browser'].filter(Boolean).join(' · ');
+      const detail = document.createElement('span');
+      detail.className = 'row-hint';
+      detail.textContent = [device.loginAt && new Date(device.loginAt).toLocaleString(), device.ip].filter(Boolean).join(' · ');
+      text.append(title, detail);
+      row.append(text);
+      if (!device.current) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'button button-outline';
+        button.textContent = 'Sign out';
+        button.onclick = () => revokeDevice(button, device.id);
+        row.append(button);
+        $('revoke-others').hidden = false;
+      }
+      list.append(row);
+    }
+  } catch (error) {
+    if (revision === deviceRevision) list.textContent = friendlyError(error);
+  }
+}
+async function revokeDevice(button, id) {
+  if (!id && !confirm('Sign out all other dashboard browsers?')) return;
+  button.disabled = true;
+  try {
+    if (id) await api('/api/sessions/' + encodeURIComponent(id), {method:'DELETE'});
+    else await api('/api/sessions/revoke-all', {method:'POST'});
+    show(id ? 'Browser signed out.' : 'Other browsers signed out.');
+    await loadDevices();
+  } catch (error) { show(friendlyError(error), true); }
+  finally { button.disabled = false; }
+}
+$('device-panel').addEventListener('toggle', () => { if ($('device-panel').open) loadDevices(); });
+$('refresh-devices').onclick = loadDevices;
+$('revoke-others').onclick = () => revokeDevice($('revoke-others'));
+
 function setAuthenticated(authenticated) {
+  notificationRevision++;
+  notificationsLoading = false;
+  $('notifications-wrap').replaceChildren();
+  $('notifications-wrap').hidden = true;
+  deviceRevision++;
+  $('device-panel').open = false;
+  $('device-list').replaceChildren();
   $('login').hidden = authenticated;
   $('dashboard').hidden = !authenticated;
-  if (authenticated) {
-    try {
-      localStorage.setItem('wa_auth', '1');
-      document.documentElement.classList.add('is-auth');
-    } catch {}
-  } else {
-    try {
-      localStorage.removeItem('wa_auth');
-      localStorage.removeItem('wa_status');
-      document.documentElement.classList.remove('is-auth', 'is-connected');
-    } catch {}
-  }
+  $('loading').hidden = true;
+  $('workspace').hidden = true;
+  $('workspace-loading').hidden = false;
+  clearInterval(countdownTimer);
   clearInterval(timer);
   nextPollAt = 0;
   notificationPollAt = 0;
-  qrRevision = null;
+  connectionRevision++;
+  connection = {};
+  clearQr();
+  $('sync-warning').hidden = true;
   window.dispatchEvent(new CustomEvent('workspace-auth', { detail: { authenticated } }));
+  clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = null;
+  settingsSaveQueued = false;
+  edits.clear();
+  settingsDirty = false;
+  saveStatus('');
   if (!authenticated) {
     // A failure from the previous session must not silence the next one.
     refreshError = '';
     return;
   }
-  settingsDirty = false;
   refresh();
   timer = setInterval(() => {
     // Keep pairing responsive; stable sessions need fewer network requests.
@@ -119,67 +193,118 @@ function setAuthenticated(authenticated) {
   }, 3000);
 }
 
-function setStatus(status = 'unknown') {
-  const normalized = String(status).toLowerCase();
-  const connected = normalized === 'connected';
-  const pending = connectionRequestPending || ['connecting', 'pairing', 'reconnecting', 'disconnecting'].includes(normalized);
+function renderConnection() {
+  const { status, retryAt, pairingExpiresAt, pairingCode, error } = connection;
+  const stale = Boolean(refreshError);
+  const connected = !stale && status === 'connected';
+  const resuming = status === 'reconnecting' || status === 'disconnecting' ||
+    (status === 'connecting' && connection.enabled === true && !connection.connectionMethod);
+  const expired = connection.rentalExpired && !connection.isAdmin;
+  const cooling = retryAt > Date.now();
+  const pairingExpired = status === 'pairing' && Boolean(pairingCode) && pairingExpiresAt <= Date.now();
+  const waiting = !pairingExpired && ['connecting', 'pairing', 'reconnecting', 'disconnecting'].includes(status);
+  const busy = stale || connectionRequestPending || waiting || cooling;
+  const state = stale ? 'stale' : pairingExpired ? 'pairing-expired' : status || 'unknown';
+  $('status').dataset.state = state;
+  const label = state === 'stale' ? 'Update needed' : state === 'qr' ? 'QR ready' : state.replaceAll('-', ' ');
+  if ($('status-label').textContent !== label) $('status-label').textContent = label;
+  const canStop = waiting || pairingExpired || cooling || status === 'qr' || status === 'pairing-expired' || status === 'error';
+  const isQr = currentConnectionMethod === 'qr';
+  const seconds = Math.max(0, Math.ceil((pairingExpiresAt - Date.now()) / 1000));
+  const code = !stale && status === 'pairing' && !expired && !connectionRequestPending && seconds > 0 ? pairingCode : '';
 
-  if (connected) {
-    if ($('cancel-qr')) $('cancel-qr').hidden = true;
-    try {
-      localStorage.setItem('wa_status', 'connected');
-      document.documentElement.classList.add('is-connected');
-    } catch {}
-  } else {
-    try {
-      localStorage.removeItem('wa_status');
-      document.documentElement.classList.remove('is-connected');
-    } catch {}
-  }
+  const saved = status === 'disconnected' && connection.linkState === 'saved' && !expired && !stale;
+  $('start-saved').hidden = !saved;
+  $('start-saved').disabled = busy;
+  $('connection-title').textContent = stale ? 'Connection status unavailable'
+    : expired ? 'Access expired' : connected ? 'WhatsApp linked'
+    : saved ? 'Bot stopped' : status === 'disconnecting' ? 'Stopping bot' : resuming ? 'Reconnecting to WhatsApp' : 'Link WhatsApp';
+  const showMethods = !stale && !connected && !expired && !resuming && !saved;
+  $('connection-method-switcher').hidden = $('connect-steps').hidden = !showMethods;
+  $('qr-panel').hidden = !showMethods || !isQr;
+  $('pairing-panel').hidden = !showMethods || isQr;
+  $('link-actions').hidden = stale || connected || expired;
+  $('linked-account').hidden = !connected || expired;
+  $('connect').disabled = $('generate-qr').disabled = $('refresh-qr').disabled = busy || connected || expired;
+  $('cancel-qr').hidden = !canStop;
+  $('cancel-qr').disabled = connectionRequestPending || status === 'disconnecting';
+  $('disconnect').disabled = stale || $('cancel-qr').disabled || (!canStop && !connected);
+  const hasLink = connected || connection.hasLink === true;
+  $('restart-worker').disabled = busy || expired || (!hasLink && status !== 'error');
+  $('restart-worker').textContent = hasLink && status === 'disconnected' ? 'Start bot' : 'Restart';
+  const incomplete = connection.linkState === 'incomplete' && ['disconnected','error'].includes(status);
+  $('unlink-whatsapp').disabled = stale || connectionRequestPending || (!hasLink && !incomplete) || status === 'disconnecting';
+  $('disconnect-hint').textContent = stale ? 'Refresh the connection status first.' : connected
+    ? 'Stop the bot and keep your WhatsApp link for later.'
+    : canStop ? 'Cancel the current connection attempt.' : 'No active WhatsApp session.';
 
-  $('status').dataset.state = normalized;
-  $('status-label').textContent = normalized.replaceAll('-', ' ');
-  $('connection-title').textContent = connected
-    ? 'Your WhatsApp is linked.'
-    : normalized === 'pairing-expired'
-      ? 'Pairing expired. Request a new code.'
-      : normalized === 'error'
-        ? 'Connection failed.'
-        : normalized === 'pairing'
-      ? 'Waiting for pairing…'
-      : pending
-        ? 'Connecting…'
-        : normalized === 'logged-out'
-          ? 'WhatsApp logged this device out.'
-          : 'Link your WhatsApp to start.';
-  $('connection-note').textContent = connected
-    ? 'Commands and settings apply to this account.'
-    : normalized === 'pairing'
-      ? 'Enter the pairing code in WhatsApp on your phone.'
-      : normalized === 'logged-out'
-        ? 'Link it again with a QR code or a pairing code.'
-        : 'In WhatsApp, open Settings → Linked devices → Link a device, then scan the QR code. Or enter your number to use a pairing code.';
-  $('connection-controls').hidden = connected;
-  $('qr-panel').hidden = connected;
-  $('linked-account').hidden = !connected;
-  if ($('connection-method-switcher')) {
-    $('connection-method-switcher').hidden = connected;
+  $('connection-controls').hidden = Boolean(code);
+  $('pairing').hidden = !code;
+  $('copy-pairing').dataset.code = code || '';
+  const formatted = code?.length === 8 ? code.slice(0, 4) + '-' + code.slice(4) : code || '';
+  if ($('pairing-code').textContent !== formatted) $('pairing-code').textContent = formatted;
+  $('pairing-countdown').textContent = code ? 'Expires in ' + seconds + 's' : '';
+
+  let note = error || '';
+  if (connectionRequestPending) note = 'Updating connection…';
+  else if (cooling) note = (error || 'Connection paused.') + ' Retry in ' + Math.ceil((retryAt - Date.now()) / 1000) + 's.';
+  else if (status === 'pairing-expired' || pairingExpired) note = 'Pairing code expired. Request a new code.';
+  else if (status === 'pairing') note = isQr ? 'A pairing request is active. Open Pairing code or cancel the request.' : code ? '' : 'Requesting pairing code…';
+  else if (resuming && status !== 'disconnecting') note = 'The bot will retry automatically. You can leave this page open.';
+  else if (status === 'connecting') note = 'Waiting for WhatsApp…';
+  else if (status === 'disconnecting') note = 'Stopping the connection…';
+  else if (status === 'disconnected' && connection.linkState === 'incomplete') note = 'No complete WhatsApp link was found. Pair your phone again.';
+  else if (status === 'disconnected' && connection.linkState === 'saved') note = 'Saved link found. Start the bot to reconnect.';
+  else if (status === 'logged-out') note = 'WhatsApp signed this device out. Link it again to continue.';
+  if ($('connection-note').textContent !== note) $('connection-note').textContent = note;
+  $('connection-note').hidden = !note;
+  if (!cooling && !code && !connectionRequestPending) clearInterval(countdownTimer);
+}
+
+function renderActivity({ activity, status }) {
+  $('worker-activity').hidden = !activity;
+  if (!activity) return;
+  const stale = activity.reportedAt && Date.now() - activity.reportedAt > 90000;
+  $('worker-health').textContent = stale ? 'Worker report overdue'
+    : activity.reportedAt ? 'Worker reporting · ' + activity.memoryMb + ' MB' : 'Waiting for first report';
+  for (const key of ['received', 'processed', 'ignored', 'failed']) {
+    $('cmd-' + key).textContent = String(activity[key] ?? 0);
   }
-  if (!connected) {
-    updateConnectionMethodUI();
+  $('cmd-acks').textContent = (activity.acknowledged ?? 0) + ' / ' + (activity.submitted ?? 0);
+  const localTime = ts => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const details = [activity.lastCommandAt ? 'Last command at ' + localTime(activity.lastCommandAt) : 'No commands yet'];
+  if (activity.rejected) details.push(activity.rejected + ' rejected replies');
+  if (activity.reconnects) details.push('Reconnect attempts ' + activity.reconnects);
+  if (activity.lastDisconnectAt) {
+    details.push('Last disconnect at ' + localTime(activity.lastDisconnectAt) +
+      (activity.disconnectCode ? ' (code ' + activity.disconnectCode + ')' : ''));
   }
-  $('connect').disabled = pending;
-  $('generate-qr').disabled = pending || connected;
-  if ($('refresh-qr')) $('refresh-qr').disabled = pending || connected;
-  const canDisconnect = !['disconnected', 'logged-out', 'unknown'].includes(normalized);
-  $('disconnect').disabled = !canDisconnect;
-  if ($('disconnect-hint')) {
-    $('disconnect-hint').textContent = connected
-      ? 'Stop this bot. Your WhatsApp link is preserved for reconnecting.'
-      : canDisconnect
-        ? 'Stop the current connection attempt or pairing session.'
-        : 'No active WhatsApp session.';
+  if (status !== 'connected' && activity.nextRetryAt > Date.now()) details.push('Retry at ' + localTime(activity.nextRetryAt));
+  $('activity-detail').textContent = details.join(' · ');
+}
+
+function updateConnection(data) {
+  const initial = !connection.status;
+  if (connection.rentalExpiresAt !== data.rentalExpiresAt || connection.rentalExpired !== data.rentalExpired) {
+    notificationRevision++;
+    notificationsLoading = false;
+    notificationPollAt = 0;
+    $('notifications-wrap').querySelectorAll('[data-renewal]').forEach(card => card.remove());
+    $('notifications-wrap').hidden = !$('notifications-wrap').children.length;
   }
+  connection = data;
+  renderActivity(data);
+  renderProfile(data);
+  $('sync-warning').hidden = true;
+  // Restore an existing attempt once, then respect the selected tab on polls.
+  if (initial && ['pairing', 'qr', 'connecting'].includes(data.status) && data.connectionMethod) {
+    currentConnectionMethod = data.connectionMethod === 'pairing' ? 'pairing' : 'qr';
+  }
+  clearInterval(countdownTimer);
+  if (data.pairingCode || data.retryAt) countdownTimer = setInterval(renderConnection, 1000);
+  updateConnectionMethodUI();
+  renderLinkedAccount(data.linkedAccount);
+  updateRentalStatus(data);
 }
 
 function renderLinkedAccount(account) {
@@ -227,16 +352,43 @@ function renderLinkedAccount(account) {
   image.src = profilePictureUrl;
 }
 
+const permissionControls = {
+  autoreply:'autoReply', voiceNotes:'voiceNotes', voiceReplies:'voiceReplies', imageAI:'imageAI',
+  groupChatAI:'groupAI', antideleteMsg:'recoveryMessages', antideleteStatus:'recoveryStatuses',
+  autostatus:'autoStatusView', statusReact:'statusReact', anticall:'anticall', antilink:'antiLink',
+  groupAdmin:'groupAdminTools', antiTagStatus:'antiTagStatus', antivv:'antiViewOnce'
+};
+function applyPermissions() {
+  const blocked = new Set(connection.blockedFeatures || []);
+  for (const [key,id] of Object.entries(permissionControls)) {
+    const input = $(id);
+    const row = input.closest('.row');
+    const denied = blocked.has(key);
+    if (denied) input.checked = false;
+    input.disabled = denied;
+    row.classList.toggle('restricted', denied);
+    const label = row.querySelector('.row-label');
+    if (denied && !label.querySelector('.policy-note')) {
+      const hint = document.createElement('small');
+      hint.className = 'policy-note';
+      hint.textContent = 'Managed by admin';
+      label.append(hint);
+    } else if (!denied) label.querySelector('.policy-note')?.remove();
+  }
+  const publicMode = $('command-mode').querySelector('[value=public]');
+  publicMode.disabled = blocked.has('publicCommands');
+  publicMode.textContent = publicMode.disabled ? 'Public · Managed by admin' : 'Public · Everyone';
+}
 function applySettings(settings = {}) {
   $('recoveryMessages').checked = settings.recoverDeleted === true;
   $('recoveryStatuses').checked = settings.recoverDeletedStatus === true;
   $('antiViewOnce').checked = settings.antiViewOnce !== false;
   $('anticall').checked = settings.anticall === true;
-  const autoReplyActive = settings.chatAI === true && settings.autoReply !== false;
+  const autoReplyActive = (settings.autoReply ?? settings.chatAI) === true;
   $('autoReply').checked = autoReplyActive;
-  $('voiceNotes').checked = Boolean(settings.voiceNotes !== false && autoReplyActive);
-  $('voiceNotes').disabled = !autoReplyActive;
-  $('voiceNotes').closest('.row')?.classList.toggle('row-disabled', !autoReplyActive);
+  $('voiceNotes').checked = settings.voiceNotes === true;
+  $('voiceReplies').checked = settings.voiceReplies === true;
+  $('imageAI').checked = settings.imageAI === true;
   const rawPresence = settings.presence ?? (settings.ghostMode ? 'off' : 'auto');
   const normalizedPresence = rawPresence === true ? 'auto' : (rawPresence === false ? 'off' : (rawPresence === 'available' ? 'online' : (rawPresence === 'composing' ? 'typing' : String(rawPresence))));
   $('presence').value = ['auto', 'online', 'typing', 'recording', 'off'].includes(normalizedPresence) ? normalizedPresence : 'auto';
@@ -246,17 +398,21 @@ function applySettings(settings = {}) {
   const reactions = Array.isArray(settings.statusReaction)
     ? settings.statusReaction.join(', ')
     : (typeof settings.statusReaction === 'string' && settings.statusReaction ? settings.statusReaction.split(/[\s,]+/).filter(Boolean).join(', ') : '💚');
-  $('statusReactionEmojis').value = reactions;
-  $('statusReactionRow')?.classList.toggle('row-disabled', !statusReactOn);
-  $('statusReactionEmojis').disabled = !statusReactOn;
+  // A response for another field must not replace a draft or reset its
+  // selection between the user selecting text and typing a correction.
+  if (!edits.has('statusReaction')) $('statusReactionEmojis').value = reactions;
   $('antiTagStatus').checked = settings.antiTagStatus === true;
   $('groupAI').checked = settings.groupChatAI === true;
   const adminToolsActive = settings.groupAdminTools === true;
   $('groupAdminTools').checked = adminToolsActive;
   $('antiLink').checked = adminToolsActive && settings.antiLink === true;
-  $('antiLink').disabled = !adminToolsActive;
+  applyPermissions();
+  updateReactionControls();
+  updateAIControls();
+  $('antiLink').disabled = !adminToolsActive || connection.blockedFeatures?.includes('antilink') === true;
   $('antiLink').closest('.row')?.classList.toggle('row-disabled', !adminToolsActive);
-  $('publicMode').checked = (settings.mode || 'public') === 'public';
+  $('command-mode').value = ['private','public'].includes(settings.mode) ? settings.mode : 'self';
+  updateModeHint();
   $('commandPrefix').value = settings.commandPrefix || '.';
   $('aiPersona').value = settings.aiSystemPrompt || '';
   const saveButton = document.getElementById('save-settings');
@@ -265,37 +421,16 @@ function applySettings(settings = {}) {
 
 function clearQr() {
   qrRevision = null;
+  $('qr').onerror = null;
   $('qr').removeAttribute('src');
   $('qr').hidden = true;
   $('qr-wrap').hidden = true;
-  if (!pairingMode) $('qr-placeholder').hidden = false;
-}
-
-function showPairingPanel(code, message) {
-  pairingMode = true;
-  $('qr-placeholder').hidden = true;
-  $('qr-wrap').hidden = true;
-  $('pairing-panel').hidden = false;
-  $('pairing-panel-copy').textContent = message || (code ? 'Enter this code in WhatsApp → Linked devices → Link with phone number.' : 'Generating pairing code…');
-  $('pairing-panel-code-wrap').hidden = !code;
-  $('pairing-panel-code').textContent = code || '';
-  const copyBtn = $('copy-pairing-panel');
-  if (copyBtn) copyBtn.dataset.code = code || '';
-}
-
-function hidePairingPanel() {
-  pairingMode = false;
-  $('pairing-panel').hidden = true;
-  $('pairing-panel-code-wrap').hidden = true;
-  $('pairing-panel-code').textContent = '';
-  const copyBtn = $('copy-pairing-panel');
-  if (copyBtn) copyBtn.dataset.code = '';
+  $('qr-placeholder').hidden = false;
 }
 
 function updateRentalStatus(data = {}) {
   const banner = $('rental-banner');
   const message = $('rental-message');
-  const icon = $('rental-icon');
   if (!banner || !message) return;
 
   if (data.isAdmin) {
@@ -306,23 +441,16 @@ function updateRentalStatus(data = {}) {
   if (data.rentalExpired) {
     banner.hidden = false;
     banner.classList.add('expired');
-    message.textContent = 'Rental expired. Your WhatsApp bot has been wiped. Please contact the administrator to renew access.';
-    $('connect').disabled = true;
-    $('generate-qr').disabled = true;
-    if ($('refresh-qr')) $('refresh-qr').disabled = true;
-    $('connection-title').textContent = 'Rental Expired';
-    $('connection-note').textContent = 'Your rental duration has ended and your bot was wiped. Contact the administrator for access.';
-    $('qr-panel').hidden = true;
-    $('connection-controls').hidden = true;
+    message.textContent = 'Rental expired. Your bot has stopped. Contact the administrator to renew access.';
     clearQr();
-    hidePairingPanel();
   } else if (data.rentalExpiresAt) {
     banner.hidden = false;
     banner.classList.remove('expired');
-    const days = data.rentalDaysLeft ?? 0;
-    message.textContent = days === 1
-      ? 'Rental access: 1 day remaining'
-      : `Rental access: ${days} days remaining`;
+    const end = new Date(data.rentalExpiresAt);
+    const days = data.rentalDaysLeft;
+    message.textContent = days <= 7
+      ? 'Access ends ' + end.toLocaleString(undefined, {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}) + '. Contact the administrator to renew.'
+      : 'Rental access · ' + days + ' days remaining';
   } else {
     banner.hidden = true;
   }
@@ -331,10 +459,12 @@ function updateRentalStatus(data = {}) {
 async function loadNotifications() {
   const wrap = $('notifications-wrap');
   if (!wrap || $('dashboard').hidden || notificationsLoading || Date.now() < notificationPollAt) return;
+  const revision = ++notificationRevision;
   notificationsLoading = true;
   notificationPollAt = Date.now() + 60000;
   try {
     const data = await api('/api/notifications');
+    if (revision !== notificationRevision) return;
     const items = Array.isArray(data.notifications) ? data.notifications : [];
     if (!items.length) {
       wrap.replaceChildren();
@@ -345,6 +475,7 @@ async function loadNotifications() {
     wrap.hidden = false;
     for (const notif of items) {
       const card = document.createElement('div');
+      if (String(notif.id).startsWith('renew-')) card.dataset.renewal = 'true';
       card.className = `notification-banner ${notif.type || 'announcement'}`;
       card.setAttribute('role', 'alert');
 
@@ -388,82 +519,55 @@ async function loadNotifications() {
       wrap.appendChild(card);
     }
   } catch {
-    notificationPollAt = Date.now() + 15000;
-    // Keep existing
+    if (revision === notificationRevision) notificationPollAt = Date.now() + 15000;
   } finally {
-    notificationsLoading = false;
+    if (revision === notificationRevision) notificationsLoading = false;
   }
 }
 
 async function refresh() {
-  if ($('dashboard').hidden || refreshing) return;
+  if ($('dashboard').hidden || connectionRequestPending) return;
+  if (refreshing) {
+    refreshQueued = true;
+    return;
+  }
+  const revision = connectionRevision;
+  const settingsAtStart = settingsRevision;
+  const saveInProgress = settingsSaving || settingsDirty;
   refreshing = true;
   try {
     const data = await api('/api/session');
-    if ($('dashboard').hidden) return;
-    refreshError = '';
-    nextPollAt = Date.now() + (['connecting', 'pairing', 'qr', 'reconnecting', 'disconnecting'].includes(data.status) ? 3000 : data.status === 'connected' ? 15000 : 18000);
-    if (data.qr && !connectionRequestPending) {
-      hidePairingPanel();
-      setConnectionMethod('qr');
+    if ($('dashboard').hidden || revision !== connectionRevision) return;
+    if (typeof data.status !== 'string' || !data.settings || typeof data.settings !== 'object') {
+      throw new Error('Could not load your workspace. Try again.');
     }
-    setStatus(data.status);
-    const copy = $('qr-status-copy');
-    const cooling = data.retryAt > Date.now();
-    const waiting = ['connecting','reconnecting','pairing','disconnecting','stopping'].includes(data.status);
-    if (copy) copy.textContent = data.error ? data.error + (cooling ? ` Retry in ${Math.ceil((data.retryAt - Date.now()) / 1000)}s.` : '') : data.status === 'connecting' ? 'Waiting for WhatsApp to send a QR code…' : data.status === 'reconnecting' ? 'Connection interrupted. Waiting to reconnect…' : data.status === 'pairing' ? 'A phone-number pairing request is active. Cancel it before starting a new QR request.' : 'Generate a secure QR code and scan it from Linked Devices.';
-    if ($('cancel-qr')) $('cancel-qr').hidden = !waiting && !cooling;
-    if (cooling) $('generate-qr').disabled = true;
-    renderLinkedAccount(data.linkedAccount);
-    updateRentalStatus(data);
+    const pending = ['connecting', 'pairing', 'qr', 'reconnecting', 'disconnecting'].includes(data.status);
+    refreshError = '';
+    nextPollAt = Date.now() + (pending || data.retryAt ? 3000 : data.status === 'connected' ? 15000 : 18000);
+    updateConnection(data);
+    const firstRender = $('workspace').hidden;
+    $('workspace').hidden = false;
+    $('workspace-loading').hidden = true;
+    if (firstRender && navLinks.some(link => link.hash === location.hash)) {
+      document.getElementById(location.hash.slice(1))?.scrollIntoView({behavior:'instant'});
+    }
+    if (firstRender) highlightNav();
     loadNotifications();
     $('admin-nav').hidden = data.isAdmin !== true;
-    if (!settingsDirty && !settingsSaving && !settingsSaveTimer) applySettings(data.settings);
-
-    if (data.rentalExpired) {
-      return;
+    if (!saveInProgress && settingsAtStart === settingsRevision && !settingsDirty && !settingsSaving) {
+      applySettings(data.settings);
     }
 
-    const hasPairingCode = data.status === 'pairing' && Boolean(data.pairingCode);
-    if (data.error) $('connection-note').textContent = data.retryAt > Date.now() ? `${data.error} Retry in ${Math.ceil((data.retryAt - Date.now()) / 1000)}s.` : data.error;
-    if (data.status !== 'pairing') {
-      $('pairing').hidden = true;
-      $('pairing-code').textContent = '';
-      if ($('copy-pairing')) $('copy-pairing').dataset.code = '';
-    }
-
-    if (hasPairingCode) {
-      const seconds = Math.max(0, Math.ceil((data.pairingExpiresAt - Date.now()) / 1000));
-      showPairingPanel(data.pairingCode, `Enter this code in WhatsApp → Linked devices → Link with phone number. Refresh in ${seconds}s if not linked.`);
-      $('pairing').hidden = false;
-      const formatted = (data.pairingCode.length === 8 && !data.pairingCode.includes('-'))
-        ? `${data.pairingCode.slice(0, 4)}-${data.pairingCode.slice(4)}`
-        : data.pairingCode;
-      $('pairing-code').textContent = formatted;
-      if ($('copy-pairing')) $('copy-pairing').dataset.code = data.pairingCode;
-    } else if (pairingMode) {
-      $('pairing').hidden = true;
-      // Keep showing pairing panel while waiting for code in pairing/connecting states.
-      if (['qr', 'error', 'pairing-expired'].includes(data.status)) {
-        hidePairingPanel();
-      } else if (['connecting', 'pairing', 'reconnecting'].includes(data.status)) {
-        showPairingPanel('', data.status === 'pairing' ? 'Waiting for pairing code…' : 'Requesting pairing code…');
-      } else if (['disconnected', 'logged-out', 'connected'].includes(data.status)) {
-        hidePairingPanel();
-      } else {
-        showPairingPanel('', 'Requesting pairing code…');
-      }
-    }
-
-    if (!pairingMode && data.qr) {
+    if (data.qr && !data.rentalExpired) {
       if (data.qrRevision && qrRevision === data.qrRevision && !$('qr').hidden) return;
       try {
+        clearQr();
         const qr = await api('/api/session/qr');
+        if ($('dashboard').hidden || revision !== connectionRevision) return;
         $('qr').onerror = () => {
           clearQr();
           show('Could not display the QR code. Request a new one.', true);
         };
-        if ($('dashboard').hidden || connectionRequestPending) return;
         if (typeof qr.dataUrl !== 'string' || !qr.dataUrl.startsWith('data:image/png;base64,')) throw new Error('Invalid QR image received.');
         qrRevision = qr.revision || data.qrRevision || null;
         $('qr').src = qr.dataUrl;
@@ -471,46 +575,67 @@ async function refresh() {
         $('qr-wrap').hidden = false;
         $('qr-placeholder').hidden = true;
       } catch (error) {
+        if ($('dashboard').hidden || revision !== connectionRevision) return;
         if (error.status !== 404) throw error;
         clearQr();
-        if ($('qr-status-copy')) $('qr-status-copy').textContent = 'QR code is changing. Waiting for the next code…';
+        $('connection-note').textContent = 'Waiting for the next QR code…';
+        $('connection-note').hidden = false;
       }
-    } else if (!pairingMode) {
+    } else {
       clearQr();
     }
   } catch (error) {
+    if (revision !== connectionRevision) return;
     if (error.status === 401) {
-      signOut();
+      window.sessionApi.reset();
+      setAuthenticated(false);
+      window.location.replace('/');
       return;
     }
     nextPollAt = Date.now() + Math.max(15000, error.retryDelay || 0);
-    // Announce a new polling failure once.
+    // A previous connection snapshot cannot confirm the current worker state.
     const message = friendlyError(error);
-    if (message !== refreshError) {
+    if ($('workspace').hidden) {
+      $('workspace-load-message').textContent = message;
+      $('retry-workspace').hidden = false;
+    } else {
       refreshError = message;
-      show(message, true);
+      clearQr();
+      $('sync-message').textContent = message + ' Retrying automatically.';
+      $('sync-warning').hidden = false;
+      $('worker-activity').hidden = true;
+      renderConnection();
     }
   } finally {
     refreshing = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      refresh();
+    }
   }
 }
 
 async function signOut() {
-  try {
-    localStorage.removeItem('wa_auth');
-    localStorage.removeItem('wa_status');
-    document.documentElement.classList.remove('is-auth', 'is-connected');
-  } catch {}
-  clearInterval(timer);
+  if ($('signout').disabled) return;
+  $('signout').disabled = true;
   try { await api('/api/logout', { method: 'POST', body: '{}' }); }
-  catch (err) { if (err.status !== 401) { show(friendlyError(err), true); setAuthenticated(true); return; } }
+  catch (err) {
+    if (err.status !== 401) {
+      $('signout').disabled = false;
+      show(friendlyError(err), true);
+      return;
+    }
+  }
   window.sessionApi.reset();
   setAuthenticated(false);
+  // Discard the old account's rendered messages, QR, and pending saves.
+  window.location.replace('/');
 }
 
-
-
-async function submitLogin() {
+async function submitLogin(event) {
+  event.preventDefault();
+  if ($('login-button').disabled) return;
+  $('login-error').hidden = true;
   const username = $('username').value.trim();
   const password = $('password').value;
   if (!username || !password) {
@@ -519,76 +644,63 @@ async function submitLogin() {
   }
   $('login-button').disabled = true;
   try {
+    if (new TextEncoder().encode(password).length > 72) {
+      throw new Error('Password is too long. Use at most 72 UTF-8 bytes.');
+    }
     await api('/api/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     });
     $('password').value = '';
     setAuthenticated(true);
-    show('Signed in.');
   } catch (error) {
-    show(friendlyError(error), true);
+    $('login-error').textContent = friendlyError(error);
+    $('login-error').hidden = false;
   } finally {
     $('login-button').disabled = false;
   }
 }
 
-async function requestConnection(phoneNumber) {
+async function changeConnection(action, body = {}) {
   if (connectionRequestPending) return;
   connectionRequestPending = true;
-  nextPollAt = 0;
-  if (!phoneNumber && $('qr-status-copy')) $('qr-status-copy').textContent = 'Requesting a QR code…';
-  for (const id of ['connect', 'generate-qr', 'refresh-qr']) $(id).disabled = true;
+  connectionRevision++;
+  clearQr();
+  renderConnection();
   try {
-    if (phoneNumber) {
-      showPairingPanel('', 'Requesting pairing code…');
-    } else {
-      hidePairingPanel();
+    $('session-result').textContent = '';
+    const data = await api('/api/session/' + action, action === 'link' ? {method:'DELETE'} : {method:'POST', body:JSON.stringify(body)});
+    if (action === 'restart') show('Worker starting. Your saved link was preserved.');
+    if (action === 'link') {
+      $('session-result').textContent = data.logoutSent ? 'Logout requested and local data removed. Check Linked devices in WhatsApp.' :
+        'Local link removed. Check Linked devices in WhatsApp and log out this device if it is still listed.';
+      show('Local WhatsApp link removed.');
     }
-    await api('/api/session/connect', {
-      method: 'POST',
-      body: JSON.stringify({ phoneNumber }),
-    });
-    show(phoneNumber ? 'Pairing code requested.' : 'Connection requested.');
+    if (action === 'disconnect') show(connection.status === 'connected' ? 'Bot stopped. Your WhatsApp link was preserved.' : 'Connection cancelled.');
   } catch (error) {
-    if (phoneNumber) hidePairingPanel();
     show(friendlyError(error), true);
   } finally {
     connectionRequestPending = false;
     nextPollAt = 0;
-    await refresh().catch(() => {});
-  }
-}
-
-async function disconnectSession() {
-  try {
-    await api('/api/session/disconnect', { method: 'POST', body: '{}' });
-    show('Bot stopped. Your linked account was preserved.');
     await refresh();
-  } catch (error) {
-    show(friendlyError(error), true);
+    if (refreshError) renderConnection();
   }
 }
 
 function extractEmojis(value) {
-  if (Array.isArray(value)) return value.filter((e) => typeof e === 'string' && e.trim()).slice(0, 10);
-  if (typeof value !== 'string') return [];
-  const tokens = value.includes(',') ? value.split(',') : value.trim().split(/\s+/);
-  const result = [];
+  const emoji = /(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u;
+  const tokens = value.trim().split(/[\s,]+/).filter(Boolean);
+  if (!tokens.length) return value.trim() ? null : ['💚'];
   const segmenter = typeof Intl?.Segmenter === 'function' ? new Intl.Segmenter('en', { granularity: 'grapheme' }) : null;
+  const result = [];
   for (const token of tokens) {
-    const trimmed = token.trim();
-    if (!trimmed) continue;
-    if (segmenter) {
-      for (const seg of segmenter.segment(trimmed)) {
-        const s = seg.segment.trim();
-        if (/\p{Extended_Pictographic}/u.test(s)) result.push(s);
-      }
-    } else {
-      if (/\p{Extended_Pictographic}/u.test(trimmed)) result.push(trimmed);
+    const parts = segmenter ? [...segmenter.segment(token)].map(part => part.segment) : [token];
+    for (const part of parts) {
+      if (!emoji.test(part) || part.length > 32 || result.length >= 10) return null;
+      result.push(part);
     }
   }
-  return result.slice(0, 10);
+  return result;
 }
 
 async function saveSettings({ silent = false } = {}) {
@@ -598,37 +710,50 @@ async function saveSettings({ silent = false } = {}) {
   }
   clearTimeout(settingsSaveTimer);
   settingsSaveTimer = null;
+  if (!edits.size) return;
   const saveRevision = settingsRevision;
   settingsSaving = true;
+  saveStatus('Saving…');
   const saveButton = document.getElementById('save-settings');
   if (saveButton) saveButton.disabled = true;
   try {
     const autoReply = $('autoReply').checked;
-    const statusReactChecked = $('statusReact').checked;
-    const emojiList = extractEmojis($('statusReactionEmojis').value);
-    const statusReaction = statusReactChecked ? (emojiList.length ? emojiList : ['💚']) : [];
-    const payload = {
+    const emojiList = edits.has('statusReaction') ? extractEmojis($('statusReactionEmojis').value) : [];
+    const invalidReactions = !emojiList;
+    const reactionError = $('reaction-error');
+    reactionError.hidden = !invalidReactions;
+    reactionError.textContent = invalidReactions ? 'Use up to 10 emojis without other text.' : '';
+    $('statusReactionEmojis').setAttribute('aria-invalid', String(invalidReactions));
+    const values = {
       recoverDeleted: $('recoveryMessages').checked,
       recoverDeletedStatus: $('recoveryStatuses').checked,
-      recoverDeletedMedia: $('recoveryMessages').checked || $('recoveryStatuses').checked,
       antiViewOnce: $('antiViewOnce').checked,
       anticall: $('anticall').checked,
-      voiceNotes: autoReply ? $('voiceNotes').checked : false,
-      chatAI: autoReply,
+      voiceNotes: $('voiceNotes').checked,
+      voiceReplies: $('voiceReplies').checked,
+      imageAI: $('imageAI').checked,
       autoReply,
       presence: $('presence').value,
-      ghostMode: $('presence').value === 'off',
       autoStatusView: $('autoStatusView').checked,
-      statusReact: statusReactChecked,
-      statusReaction,
+      statusReact: $('statusReact').checked,
+      statusReaction: emojiList,
       antiTagStatus: $('antiTagStatus').checked,
       groupChatAI: $('groupAI').checked,
       groupAdminTools: $('groupAdminTools').checked,
       antiLink: $('antiLink').checked,
-      mode: $('publicMode').checked ? 'public' : 'self',
+      mode: $('command-mode').value,
       commandPrefix: $('commandPrefix').value.trim() || '.',
       aiSystemPrompt: $('aiPersona').value.trim(),
     };
+    const payload = Object.fromEntries([...edits.keys()].map(key => [key, values[key]]));
+    // Keep an invalid reaction draft local. Other toggles must still save.
+    if (invalidReactions) {
+      delete payload.statusReaction;
+      if (!Object.keys(payload).length) {
+        saveStatus('Status reactions need attention.', true);
+        return;
+      }
+    }
     let chatAIDeclined = false;
     let result;
     try {
@@ -639,14 +764,25 @@ async function saveSettings({ silent = false } = {}) {
       // viewing among them — instead of losing all of them to it.
       if (!/ChatAI requires/i.test(error?.message || '')) throw error;
       chatAIDeclined = true;
-      payload.chatAI = false;
       payload.autoReply = false;
       result = await api('/api/settings', { method: 'PATCH', body: JSON.stringify(payload) });
     }
-    if (settingsRevision === saveRevision) {
+    if ($('dashboard').hidden) return;
+    if (!result.settings || typeof result.settings !== 'object' || Array.isArray(result.settings)) {
+      throw new Error('The server did not confirm the settings. Refresh to check them.');
+    }
+    for (const [key, revision] of edits) {
+      if (revision <= saveRevision && Object.hasOwn(payload, key)) edits.delete(key);
+    }
+    if (settingsRevision === saveRevision && invalidReactions) {
+      applySettings(result.settings);
+      saveStatus('Other settings saved. Check status reactions.', true);
+      if (chatAIDeclined) show('Auto-reply stayed off because the server needs a Groq key.', true);
+    } else if (settingsRevision === saveRevision) {
       settingsDirty = false;
       applySettings(result.settings);
-      if (!silent) {
+      saveStatus(chatAIDeclined ? 'Saved with auto-reply off' : 'Saved');
+      if (!silent || chatAIDeclined) {
         show(chatAIDeclined
           ? 'Saved. ChatAI needs the administrator’s Groq key, so auto-reply stayed off.'
           : 'Settings saved.');
@@ -657,6 +793,28 @@ async function saveSettings({ silent = false } = {}) {
       settingsSaveQueued = true;
     }
   } catch (error) {
+    if (error.status === 403 && saveRevision === settingsRevision) {
+      // A member's permissions may have changed since the last poll.
+      const latest = await api('/api/session').catch(() => null);
+      if (latest && saveRevision === settingsRevision && !$('dashboard').hidden) {
+        connection.blockedFeatures = latest.blockedFeatures || [];
+        for (const key of connection.blockedFeatures) {
+          const control = permissionControls[key];
+          if (control) edits.delete(settingKeys[control] || control);
+          if (key === 'publicCommands') edits.delete('mode');
+        }
+        settingsDirty = edits.size > 0;
+        if (!settingsDirty) applySettings(latest.settings);
+        else {
+          applyPermissions();
+          updateAIControls();
+          updateReactionControls();
+          if (connection.blockedFeatures.includes('publicCommands')) $('command-mode').value = latest.settings.mode;
+          if (connection.blockedFeatures.includes('antilink') || !$('groupAdminTools').checked) $('antiLink').disabled = true;
+        }
+      }
+    }
+    saveStatus('Save failed. ' + friendlyError(error), true);
     show(friendlyError(error), true);
   } finally {
     settingsSaving = false;
@@ -670,48 +828,49 @@ async function saveSettings({ silent = false } = {}) {
 
 async function restoreAuthentication() {
   // Sessions live in an HttpOnly cookie, so only the server can confirm one.
+  $('retry-auth').hidden = true;
+  $('auth-status').textContent = 'Loading your workspace…';
   try {
-    await api('/api/session');
-    setAuthenticated(true);
-  } catch {
-    setAuthenticated(false);
+    setAuthenticated(await window.sessionApi.isAuthenticated());
+  } catch (error) {
+    $('auth-status').textContent = 'Could not check your sign-in. ' + friendlyError(error);
+    $('retry-auth').hidden = false;
   }
 }
+$('retry-auth').addEventListener('click', restoreAuthentication);
 
-$('login-button').addEventListener('click', submitLogin);
-$('username').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') $('login-button').click();
+$('retry-session').addEventListener('click', async () => {
+  $('retry-session').disabled = true;
+  try { await refresh(); }
+  finally { $('retry-session').disabled = false; }
 });
-$('password').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') $('login-button').click();
+window.addEventListener('online', () => {
+  if (!$('loading').hidden && !$('retry-auth').hidden) restoreAuthentication();
+  else if (!$('sync-warning').hidden || !$('retry-workspace').hidden) refresh();
 });
-
-$('connect').addEventListener('click', async () => {
-  const phoneNumber = $('phone').value.trim();
-  if (!phoneNumber) {
-    show('Enter your phone number with country code to get a pairing code.', true);
+$('retry-workspace').addEventListener('click', () => {
+  $('retry-workspace').hidden = true;
+  $('workspace-load-message').textContent = 'Loading your settings…';
+  refresh();
+});
+$('login-form').addEventListener('submit', submitLogin);
+$('connection-controls').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if ($('connect').disabled) return;
+  const phone = $('phone').value.trim();
+  const phoneNumber = phone.replace(/\D/g, '');
+  if (!/^\+?[\d\s()-]+$/.test(phone) || !/^[1-9]\d{6,14}$/.test(phoneNumber)) {
+    show('Enter a valid phone number with country code.', true);
     $('phone').focus();
     return;
   }
-  const clean = phoneNumber.replace(/\D/g, '');
-  if (clean.startsWith('0')) {
-    show('Include your country code (e.g. 233... or 1...) without leading 0.', true);
-    $('phone').focus();
-    return;
-  }
-  setConnectionMethod('pairing');
-  await requestConnection(phoneNumber);
+  changeConnection('connect', { phoneNumber });
 });
-$('generate-qr').addEventListener('click', async () => {
-  setConnectionMethod('qr');
-  await requestConnection(null);
-});
-$('refresh-qr').addEventListener('click', async () => {
-  setConnectionMethod('qr');
-  await requestConnection(null);
-});
-$('disconnect').addEventListener('click', disconnectSession);
-$('cancel-qr')?.addEventListener('click', disconnectSession);
+$('generate-qr').addEventListener('click', () => changeConnection('connect'));
+$('refresh-qr').addEventListener('click', () => changeConnection('connect', { refreshQr: true }));
+for (const id of ['disconnect', 'cancel-qr']) {
+  $(id).addEventListener('click', () => changeConnection('disconnect'));
+}
 
 const saveSettingsButton = document.getElementById('save-settings');
 if (saveSettingsButton) saveSettingsButton.addEventListener('click', saveSettings);
@@ -726,69 +885,82 @@ $('copy-pairing').addEventListener('click', async () => {
     show('Select the code and copy it by hand.', true);
   }
 });
-const copyPairingPanel = document.getElementById('copy-pairing-panel');
-if (copyPairingPanel) copyPairingPanel.addEventListener('click', async () => {
-  const code = copyPairingPanel.dataset.code || $('pairing-panel-code')?.textContent || '';
-  if (!code) return;
-  try {
-    await navigator.clipboard.writeText(code.trim());
-    show('Pairing code copied.');
-  } catch {
-    show('Select the code and copy it by hand.', true);
-  }
-});
-const backToQr = document.getElementById('back-to-qr');
-if (backToQr) backToQr.addEventListener('click', async () => {
-  setConnectionMethod('qr');
-  hidePairingPanel();
-  await requestConnection(null);
+$('connection-method-switcher').addEventListener('keydown', (event) => {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const qr = event.key === 'Home' || (event.key !== 'End' && currentConnectionMethod !== 'qr');
+  setConnectionMethod(qr ? 'qr' : 'pairing');
+  $('switch-method-' + currentConnectionMethod).focus();
 });
 
 $('switch-method-qr').addEventListener('click', () => setConnectionMethod('qr'));
 $('switch-method-pairing').addEventListener('click', () => setConnectionMethod('pairing'));
 
-for (const id of [
-  'recoveryMessages', 'recoveryStatuses', 'antiViewOnce', 'anticall', 'voiceNotes',
-  'autoReply', 'autoStatusView', 'statusReact', 'antiTagStatus', 'groupAI',
-  'groupAdminTools', 'antiLink', 'publicMode', 'presence',
-]) {
-  $(id).addEventListener('change', () => queueAutoSave(250));
+function updateModeHint() {
+  const hints = {
+    self: 'Only you can run commands in direct chats and groups.',
+    private: 'Listed admins can also run permitted commands.',
+    public: 'Anyone can use public commands. Admin and owner restrictions still apply.'
+  };
+  $('mode-hint').textContent = hints[$('command-mode').value];
 }
-$('statusReact').addEventListener('change', () => {
-  const on = $('statusReact').checked;
-  $('statusReactionEmojis').disabled = !on;
-  $('statusReactionRow')?.classList.toggle('row-disabled', !on);
-});
-$('statusReactionEmojis').addEventListener('input', () => queueAutoSave(600));
-$('autoReply').addEventListener('change', () => {
-  const on = $('autoReply').checked;
-  $('voiceNotes').disabled = !on;
-  $('voiceNotes').closest('.row')?.classList.toggle('row-disabled', !on);
-  if (!on) {
-    $('voiceNotes').checked = false;
+$('command-mode').addEventListener('change', updateModeHint);
+const settingKeys = {
+  recoveryMessages: 'recoverDeleted', recoveryStatuses: 'recoverDeletedStatus',
+  groupAI: 'groupChatAI', 'command-mode': 'mode',
+};
+for (const id of [
+  'recoveryMessages', 'recoveryStatuses', 'antiViewOnce', 'anticall', 'voiceNotes', 'voiceReplies', 'imageAI',
+  'autoReply', 'autoStatusView', 'statusReact', 'antiTagStatus', 'groupAI',
+  'groupAdminTools', 'antiLink', 'command-mode', 'presence',
+]) {
+  $(id).addEventListener('change', () => queueAutoSave(settingKeys[id] || id, 250));
+}
+function updateReactionControls() {
+  const enabled = $('autoStatusView').checked && !connection.blockedFeatures?.includes('statusReact');
+  $('statusReact').disabled = !enabled;
+  $('statusReact').closest('.row').classList.toggle('row-disabled', !enabled);
+  const allowEmojis = enabled && $('statusReact').checked;
+  $('statusReactionEmojis').disabled = !allowEmojis;
+  $('statusReactionRow').classList.toggle('row-disabled', !allowEmojis);
+}
+$('autoStatusView').addEventListener('change', updateReactionControls);
+$('statusReact').addEventListener('change', updateReactionControls);
+$('statusReactionEmojis').addEventListener('input', () => queueAutoSave('statusReaction', 600));
+function updateAIControls() {
+  for (const id of ['voiceNotes', 'voiceReplies', 'imageAI']) {
+    const disabled = !!connection.blockedFeatures?.includes(id) || !$('autoReply').checked || (id === 'voiceReplies' && !$('voiceNotes').checked);
+    $(id).disabled = disabled;
+    $(id).closest('.row').classList.toggle('row-disabled', disabled);
   }
-});
+}
+$('autoReply').addEventListener('change', updateAIControls);
+$('voiceNotes').addEventListener('change', updateAIControls);
 $('groupAdminTools').addEventListener('change', () => {
-  const on = $('groupAdminTools').checked;
+  const on = $('groupAdminTools').checked && !connection.blockedFeatures?.includes('antilink');
   $('antiLink').disabled = !on;
   $('antiLink').closest('.row')?.classList.toggle('row-disabled', !on);
   if (!on) {
     $('antiLink').checked = false;
+    edits.set('antiLink', settingsRevision);
   }
 });
-$('commandPrefix').addEventListener('input', () => queueAutoSave(700));
-$('aiPersona').addEventListener('input', () => queueAutoSave(900));
+$('commandPrefix').addEventListener('input', () => queueAutoSave('commandPrefix', 700));
+$('aiPersona').addEventListener('input', () => queueAutoSave('aiSystemPrompt', 900));
 document.querySelectorAll('.persona-pill').forEach((pill) => {
   pill.addEventListener('click', () => {
     const prompt = pill.dataset.prompt ?? pill.textContent.trim();
-    $('aiPersona').value = prompt;
-    queueAutoSave(300);
+    const field = $('aiPersona');
+    const name = field.value.match(/^\s*Name\s*[:=]\s*([^.!?;\n]{1,64})(?:[.!?;\n]|$)/i)?.[1]?.trim();
+    field.value = name && prompt ? 'Name: ' + name + '. ' + prompt : prompt;
+    queueAutoSave('aiSystemPrompt', 300);
   });
 });
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && !$('dashboard').hidden) {
     notificationPollAt = 0;
+    if ($('device-panel').open) loadDevices();
     refresh();
   }
 });
@@ -811,6 +983,91 @@ async function initContactAdmin() {
     // Fail silently
   }
 }
+
+let profileEdited = false;
+function renderProfile(data) {
+  const name = data.displayName || data.userId || 'Member';
+  const date = value => value ? new Date(value).toLocaleDateString(undefined, {day:'numeric', month:'short', year:'numeric'}) : '—';
+  $('profile-name').textContent = name;
+  $('profile-initial').textContent = Array.from(name)[0].toUpperCase();
+  $('profile-user').textContent = '@' + (data.userId || 'member');
+  $('password-user').value = data.userId || '';
+  $('profile-role').textContent = data.isAdmin ? 'Administrator' : 'Member';
+  $('profile-created').textContent = date(data.createdAt);
+  $('profile-login').textContent = data.loginAt ? new Date(data.loginAt).toLocaleString() : '—';
+  $('profile-rental').textContent = data.isAdmin || !data.rentalExpiresAt ? 'No expiry' : date(data.rentalExpiresAt);
+  if (!profileEdited) $('profile-display').value = data.displayName || '';
+}
+
+$('profile-display').addEventListener('input', () => { profileEdited = true; $('profile-result').textContent = ''; });
+$('profile-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = $('profile-display');
+  const button = $('save-profile');
+  if (button.disabled) return;
+  button.disabled = input.disabled = true;
+  try {
+    const data = await api('/api/account/profile', { method:'PATCH', body:JSON.stringify({displayName:input.value}) });
+    profileEdited = false;
+    connection.displayName = data.displayName;
+    renderProfile(connection);
+    $('profile-result').textContent = 'Profile saved.';
+    refresh();
+  } catch (error) { $('profile-result').textContent = friendlyError(error); }
+  finally { button.disabled = input.disabled = false; }
+});
+$('password-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = $('change-password');
+  if (button.disabled) return;
+  const currentPassword = $('current-password').value;
+  const newPassword = $('new-password').value;
+  const result = $('password-result');
+  result.classList.add('field-error');
+  if (newPassword !== $('confirm-new-password').value) return void (result.textContent = 'Passwords do not match.');
+  if (new TextEncoder().encode(newPassword).length > 72) return void (result.textContent = 'Use at most 72 UTF-8 bytes.');
+  if (currentPassword === newPassword) return void (result.textContent = 'Choose a different password.');
+  button.disabled = true;
+  result.textContent = '';
+  try {
+    const data = await api('/api/account/password', {method:'POST', body:JSON.stringify({currentPassword,newPassword})});
+    $('password-form').reset();
+    result.classList.remove('field-error');
+    result.textContent = data.signInRequired ? 'Password changed. Sign in again.' : 'Password changed. Other browsers were signed out.';
+    if (data.signInRequired) window.location.replace('/');
+    else if ($('device-panel').open) loadDevices();
+  } catch (error) { result.textContent = friendlyError(error); }
+  finally { button.disabled = false; }
+});
+$('start-saved').addEventListener('click', () => changeConnection('restart'));
+$('restart-worker').addEventListener('click', () => changeConnection('restart'));
+$('unlink-whatsapp').addEventListener('click', () => $('unlink-dialog').showModal());
+$('keep-link').addEventListener('click', () => $('unlink-dialog').close());
+$('confirm-unlink').addEventListener('click', () => {
+  $('unlink-dialog').close();
+  if (!$('unlink-whatsapp').disabled) changeConnection('link');
+});
+
+const navLinks = [...document.querySelectorAll('.workspace-nav a')];
+function highlightNav() {
+  const marker = window.innerWidth <= 860 ? 120 : 180;
+  const sections = navLinks.map(link => document.getElementById(link.hash.slice(1)).getBoundingClientRect());
+  let index = 0;
+  sections.forEach((rect, i) => {
+    if (rect.top <= marker && (rect.top > sections[index].top || navLinks[i].hash === location.hash)) index = i;
+  });
+  if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) index = navLinks.length - 1;
+  const active = navLinks[index];
+  if (active.hasAttribute('aria-current')) return;
+  for (const link of navLinks) {
+    if (link === active) link.setAttribute('aria-current', 'location');
+    else link.removeAttribute('aria-current');
+  }
+}
+window.addEventListener('hashchange', highlightNav);
+window.addEventListener('scroll', highlightNav, {passive:true});
+window.addEventListener('resize', highlightNav);
+highlightNav();
 
 initContactAdmin();
 restoreAuthentication();

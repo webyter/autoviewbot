@@ -8,8 +8,6 @@
 
 const assert = require('assert');
 const fs = require('fs');
-const os = require('os');
-const path = require('path');
 const { downloadMediaToFile, extensionFor, MAX_MEDIA_BYTES } = require('../lib/media');
 
 let passed = 0;
@@ -28,6 +26,42 @@ const fakeBaileys = (chunks, opts = {}) => ({
 
 (async () => {
     console.log('\nstreaming media download (lib/media)');
+
+    await t('buffered voice downloads stop as soon as the byte limit is exceeded', async () => {
+        const { collectStream, isExpiredLink } = require('../lib/media');
+        let closed = false;
+        async function* audio() {
+            try {
+                yield Buffer.from('123');
+                yield Buffer.from('45');
+                assert.fail('read past the limit');
+            } finally { closed = true; }
+        }
+        await assert.rejects(collectStream(audio(), 4), { code: 'MEDIA_TOO_LARGE' });
+        assert.ok(closed);
+        assert.equal((await collectStream([Buffer.from('1234')], 4)).toString(), '1234');
+        assert.equal(isExpiredLink({ directPath: '/audio?oe=00000001' }), true);
+    });
+
+    await t('voice transcription reads from disk and cleans up even on failure', async () => {
+        const { transcribeNote } = require('../lib/media');
+        const message = { key: { id: 'v1' }, message: { audioMessage: { mediaKey: Buffer.alloc(32) } } };
+        const original = fs.openAsBlob;
+        let file;
+        fs.openAsBlob = (name, opts) => { file = name; return original(name, opts); };
+        try {
+            const run = callback => transcribeNote({}, fakeBaileys([Buffer.from('voice')]), message, callback);
+            assert.equal(await run(async blob => {
+                assert.ok(fs.existsSync(file));
+                assert.equal(blob.type, 'audio/ogg');
+                return blob.text();
+            }), 'voice');
+            assert.ok(!fs.existsSync(file));
+            file = null;
+            await assert.rejects(run(async () => { throw new Error('test upload failure'); }), /test upload failure/);
+            assert.ok(file && !fs.existsSync(file));
+        } finally { fs.openAsBlob = original; }
+    });
 
     await t('downloads the media to a temp file', async () => {
         const payload = Buffer.from('X'.repeat(4096));

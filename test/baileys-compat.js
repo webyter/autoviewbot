@@ -16,6 +16,17 @@ const os = require('node:os');
         const reopened = await b.useMultiFileAuthState(dir);
         assert.equal(reopened.state.creds.registrationId,id);
         assert.equal(reopened.state.creds.registered,false);
+        const {linkedCredentials} = require('../lib/account-policy');
+        const creds = reopened.state.creds;
+        creds.me = {id:'15550000001:3@s.whatsapp.net'};
+        assert.equal(linkedCredentials(creds),false);
+        creds.account = {details:Buffer.alloc(10), accountSignature:Buffer.alloc(64)};
+        await reopened.saveCreds();
+        assert.equal(linkedCredentials(creds),true);
+        const stored = JSON.parse(fs.readFileSync(path.join(dir,'creds.json'),'utf8'));
+        assert.equal(linkedCredentials(stored),true);
+        stored.account.accountSignature.data = 'incomplete';
+        assert.equal(linkedCredentials(stored),false);
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }
     console.log('Baileys exports and auth persistence verified without a live connection');
 })().catch(err=>{console.error(err);process.exitCode=1;});

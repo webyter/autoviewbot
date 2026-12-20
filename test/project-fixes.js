@@ -81,10 +81,13 @@ async function waitExit(child) {
         fs.writeFileSync(path.join(actual, 'autoviewer.lock'), '123');
         const dest = path.join(app, 'archives');
         const env = { ...process.env, APP_DIR: app }; delete env.SESSION_DIR;
+        fs.mkdirSync(dest, { mode: 0o750 });
+        fs.chmodSync(dest, 0o750);
         const result = spawnSync('bash', [path.join(ROOT, 'scripts/backup.sh'), dest], { env, encoding: 'utf8' });
         assert.strictEqual(result.status, 0, result.stderr);
         const archive = path.join(dest, fs.readdirSync(dest).find(f => f.endsWith('.tar.gz')));
         assert.strictEqual(fs.statSync(archive).mode & 0o777, 0o600);
+        assert.equal(fs.statSync(dest).mode & 0o777, 0o750, 'preserve existing directory permissions');
         const restore = path.join(app, 'restore'); fs.mkdirSync(restore);
         assert.strictEqual(spawnSync('tar', ['-xzf', archive, '-C', restore]).status, 0);
         for (const [file, value] of Object.entries(data)) assert.strictEqual(fs.readFileSync(path.join(restore, 'session', file), 'utf8'), value);
@@ -92,6 +95,20 @@ async function waitExit(child) {
         const nested = spawnSync('bash', [path.join(ROOT, 'scripts/backup.sh'), path.join(actual, 'archives')], { env, encoding: 'utf8' });
         assert.notStrictEqual(nested.status, 0);
         assert.match(nested.stderr, /outside the session directory/);
+        assert.ok(!fs.existsSync(path.join(actual, 'archives')));
+        const bin = path.join(app, 'bin');
+        fs.mkdirSync(bin);
+        const script = path.join(ROOT, 'scripts/backup.sh');
+        const runBackup = () => spawnSync('bash', [script, dest], {
+            env: { ...env, PATH: bin + path.delimiter + env.PATH }, encoding: 'utf8'
+        });
+        fs.writeFileSync(path.join(bin, 'date'), '#!/bin/sh\necho 20260101T000000Z\n', { mode: 0o700 });
+        for (let i = 0; i < 2; i++) assert.equal(runBackup().status, 0);
+        const published = fs.readdirSync(dest).sort();
+        assert.equal(published.length, 3, 'two backups in the same second must both survive');
+        fs.writeFileSync(path.join(bin, 'tar'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+        assert.notEqual(runBackup().status, 0);
+        assert.deepEqual(fs.readdirSync(dest).sort(), published, 'failed backups leave no partial files');
     });
     await test('backup refuses a missing configured session directory', () => {
         const result = spawnSync('bash', [path.join(ROOT, 'scripts/backup.sh'), path.join(temp, 'missing-archives')], { env: { ...envFor(path.join(temp, 'absent')), APP_DIR: temp }, encoding: 'utf8' });

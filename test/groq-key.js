@@ -17,6 +17,11 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
+// The test must never load an operator's API key, even from the dashboard.
+const isolated = fs.mkdtempSync(path.join(os.tmpdir(), 'av-key-test-'));
+process.env.CONFIG_ENV_FILES = path.join(isolated, 'absent.env');
+process.env.SESSION_DIR = isolated;
+delete process.env.GROQ_API_KEY;
 const config = require('../config');
 
 let passed = 0;
@@ -46,7 +51,7 @@ function resolveInChild({ env = {}, envFileContent = null } = {}) {
         }));
     `;
     const res = spawnSync(process.execPath, ['-e', script], {
-        env: { PATH: process.env.PATH, NODE_ENV: 'test', CONFIG_ENV_FILES: configEnvFiles, ...env },
+        env: { PATH: process.env.PATH, NODE_ENV: 'test', CONFIG_ENV_FILES: configEnvFiles, SESSION_DIR: dir, ...env },
         encoding: 'utf8'
     });
     fs.rmSync(dir, { recursive: true, force: true });
@@ -102,19 +107,21 @@ t('the environment wins over the env file', () => {
     assert.strictEqual(r.key, 'environment-key-value');
 });
 
-t('the ChatAI path degrades gracefully with no key', async () => {
-    // askGroq must not throw or hang when the key is missing — it returns a
-    // friendly message instead.
-    const { askGroq } = require('../lib/groqAI.js');
-    const saved = process.env.GROQ_API_KEY;
-    delete process.env.GROQ_API_KEY;
-    try {
-        const reply = await askGroq('1@s.whatsapp.net', 'hi', 'Tester', {});
-        assert.ok(typeof reply === 'string' && reply.length > 0, 'must return a message');
-    } finally {
-        if (saved !== undefined) process.env.GROQ_API_KEY = saved;
-    }
-});
+async function checkMissingKey() {
+    const { askGroq, getGroqStatus } = require('../lib/groqAI.js');
+    assert.equal(getGroqStatus().configured, false);
+    const reply = await askGroq('1@s.whatsapp.net', 'hi', 'Tester', {});
+    assert.ok(typeof reply === 'string' && reply.length > 0, 'must return a message');
+}
 
-console.log(`\n${passed} passed, ${failed} failed`);
-if (failed) process.exitCode = 1;
+checkMissingKey().then(() => {
+    passed++;
+    console.log('  ok ChatAI handles a missing key');
+}).catch(err => {
+    failed++;
+    console.error('  FAIL missing key:', err.message);
+}).finally(() => {
+    fs.rmSync(isolated, { recursive: true, force: true });
+    console.log(`\n${passed} passed, ${failed} failed`);
+    if (failed) process.exitCode = 1;
+});

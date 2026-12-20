@@ -7,52 +7,42 @@
   <meta name="description" content="Autoviewer — manage and automate your WhatsApp workspace.">
   <link rel="icon" type="image/svg+xml" href="/brand.svg">
   <title>Autoviewer — WhatsApp Workspace</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/styles.css">
-  <script>
-    (function () {
-      try {
-        if (localStorage.getItem('wa_auth') === '1') {
-          document.documentElement.classList.add('is-auth');
-          if (localStorage.getItem('wa_status') === 'connected') {
-            document.documentElement.classList.add('is-connected');
-          }
-        }
-      } catch (e) {}
-    })();
-  </script>
-  <script src="/session-api.js?v=2" defer></script>
-  <script src="/app.js?v=3" defer></script>
+  <link rel="stylesheet" href="/styles.css?v=11">
+  <script src="/session-api.js?v=5" defer></script>
+  <script src="/app.js?v=11" defer></script>
+  <script src="/password-toggle.js?v=1" defer></script>
 </head>
 <body>
-  <section id="login" class="auth-screen">
+  <div id="loading" class="loading" role="status"><div class="skeleton" aria-hidden="true"><i></i><i></i><i></i><i></i></div><span id="auth-status">Loading your workspace…</span>
+    <button class="button button-primary" type="button" id="retry-auth" hidden>Try again</button>
+  </div>
+  <main id="login" class="auth-screen" hidden>
     <div class="auth-card">
       <a class="brand brand-auth" href="/" aria-label="Autoviewer home">
         <img class="brand-mark" src="/brand.svg" alt="" aria-hidden="true">
         <span>Autoviewer</span>
       </a>
       <span class="auth-kicker"><span></span> YOUR WHATSAPP WORKSPACE</span>
-      <h1>Good to have<br>you back.</h1>
-      <p class="auth-copy">All your automations, in one calm place.</p>
+      <h1>Welcome back</h1>
+      <p class="auth-copy">Sign in to manage your WhatsApp automations.</p>
 
-      <div class="auth-fields">
+      <form id="login-form" class="auth-fields" method="post">
         <label for="username">Username</label>
-        <input id="username" type="text" autocomplete="username" minlength="2" maxlength="20" placeholder="Enter your username">
+        <input id="username" name="username" required type="text" autocomplete="username" minlength="2" maxlength="20" placeholder="Enter your username">
         <label for="password">Password</label>
-        <input id="password" type="password" autocomplete="current-password" minlength="6" maxlength="256" placeholder="Enter your password">
-        <button id="login-button" class="button button-primary button-wide" type="button">Sign in</button>
+        <input id="password" name="password" required type="password" autocomplete="current-password" minlength="6" maxlength="256" placeholder="Enter your password">
+        <button id="login-button" class="button button-primary button-wide" type="submit">Sign in</button>
+        <p id="login-error" class="form-message" role="alert" hidden></p>
         <a class="button button-quiet button-wide auth-link" href="/register">Create an account</a>
         <a id="login-contact-admin" class="button button-outline button-wide contact-admin-btn" href="#" target="_blank" rel="noopener noreferrer" hidden>
           <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
           <span>Contact Admin on WhatsApp</span>
         </a>
-      </div>
+      </form>
 
       <div class="auth-foot"><span class="secure-dot"></span> Only connect WhatsApp accounts you own or manage.</div>
     </div>
-  </section>
+  </main>
 
   <div id="dashboard" class="app-shell" hidden>
     <header class="dashboard-header">
@@ -67,115 +57,116 @@
       </div>
     </header>
 
-    <main class="shell">
-      <section class="block connection-block" id="connection-section" data-conn-method="qr">
-        <div class="connection-hero-header">
-          <p class="workspace-eyebrow"><span class="workspace-eyebrow-dot"></span> YOUR WORKSPACE</p>
-          <div class="connection-hero-title-row">
-            <h2 class="block-title">Connection</h2>
-            <div class="workspace-hero-chips">
-              <span class="hero-chip">🔒 End-to-End Encryption</span>
-              <span class="hero-chip">⚡ Automated Workspace</span>
-            </div>
-          </div>
+    <div id="workspace-loading" class="loading" role="status">
+      <div class="skeleton" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <p id="workspace-load-message">Loading your settings…</p>
+      <button id="retry-workspace" type="button" class="button button-outline" hidden>Try again</button>
+    </div>
+    <main id="workspace" class="shell" hidden>
+      <nav class="workspace-nav" aria-label="Dashboard">
+        <a href="#connection-section"><svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5z M9 10v2 M15 10v2 M9 15h6 M12 2v3"/></svg>Bot</a>
+        <a href="#protection-section"><svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 4 6v6q0 6 8 10 8-4 8-10V6z M9 12l2 2 4-5"/></svg>Safety</a>
+        <a href="#automation-section"><svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 10-13h-8z"/></svg>Auto</a>
+        <a href="#groups-section"><svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 20v-2a6 6 0 0 1 12 0v2 M9 4a4 4 0 1 0 .01 0 M16 5a4 4 0 0 1 0 8 M17 15q4 1 4 5"/></svg>Groups</a>
+        <a href="#access-section"><svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3"/></svg>Access</a>
+        <a href="#account-section"><svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a4 4 0 1 0 .01 0 M4 21a8 8 0 0 1 16 0"/></svg>Account</a>
+      </nav>
+      <section class="block connection-block" id="connection-section">
+        <div id="rental-banner" class="rental-banner" hidden role="status">
+          <span id="rental-icon" class="rental-icon" aria-hidden="true">
+            <svg class="icon-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+          </span>
+          <span id="rental-message" class="rental-message">Rental active</span>
         </div>
-        <div class="workspace-hero-mark" aria-hidden="true"><span></span><span></span><span></span><img src="/brand.svg" alt=""></div>
-        <div id="connection-method-switcher" class="connection-method-switcher" role="tablist" aria-label="Connection Method">
-          <div class="method-switch-group">
-            <button type="button" id="switch-method-qr" class="method-tab active" role="tab" aria-selected="true">
-              <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM19 14v2M14 19h2M19 19h2v2"/></svg>
-              <span>QR Code</span>
-            </button>
-            <button type="button" id="switch-method-pairing" class="method-tab" role="tab" aria-selected="false">
-              <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 6h2M10 18h4"/></svg>
-              <span>Pairing Code</span>
-            </button>
-          </div>
+        <div id="sync-warning" class="sync-warning" hidden>
+          <span id="sync-message" role="status"></span>
+          <button type="button" class="button button-outline" id="retry-session">Retry</button>
         </div>
         <div class="connect-grid">
-          <div id="qr-panel" class="qr-panel">
-            <div id="qr-placeholder" class="qr-placeholder">
-              <span class="qr-placeholder-icon" aria-hidden="true">
-                <svg class="icon-svg" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM19 14v2M14 19h2M19 19h2v2"/></svg>
-              </span>
-              <span class="qr-placeholder-title">Link WhatsApp</span>
-              <span id="qr-status-copy" class="qr-placeholder-copy" role="status" aria-live="polite">Generate a secure QR code and scan it from Linked Devices.</span>
-              <button id="generate-qr" class="button button-primary" type="button">Show QR code</button>
-              <button id="cancel-qr" class="button button-quiet" type="button" hidden>Cancel connection</button>
-            </div>
-            <div id="qr-wrap" class="qr-wrap" hidden>
-              <div class="qr-frame">
-                <img id="qr" alt="WhatsApp QR code" hidden>
-                <span class="qr-logo" aria-hidden="true">
-                  <svg viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" focusable="false">
-                    <defs>
-                      <linearGradient id="wa-green" x1="4" y1="3" x2="27" y2="29" gradientUnits="userSpaceOnUse">
-                        <stop stop-color="#39e879"/>
-                        <stop offset="1" stop-color="#079b53"/>
-                      </linearGradient>
-                    </defs>
-                    <circle cx="16" cy="16" r="16" fill="url(#wa-green)"/>
-                    <path d="M16 5.3a10.6 10.6 0 0 0-9.1 16l-1.2 5 5.1-1.3A10.6 10.6 0 1 0 16 5.3Z" fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.45"/>
-                    <path d="M21.9 19.2c-.3-.2-1.8-.9-2.1-1-.3-.1-.5-.2-.7.2-.2.3-.8 1-1 1.2-.2.2-.4.2-.7.1-.3-.2-1.3-.5-2.5-1.5-.9-.8-1.5-1.8-1.7-2.1-.2-.3 0-.5.1-.7l.5-.5c.2-.2.2-.3.3-.5.1-.2 0-.4 0-.5-.1-.1-.7-1.7-.9-2.3-.2-.6-.5-.5-.7-.5h-.6c-.2 0-.5.1-.8.4-.3.3-1.1 1.1-1.1 2.5s1.1 2.9 1.2 3.1c.2.2 2.1 3.3 5.1 4.6.7.3 1.3.5 1.7.6.7.2 1.4.2 1.9.1.6-.1 1.8-.7 2-1.4.3-.7.3-1.3.2-1.4-.1-.1-.3-.2-.6-.3Z" fill="#fff"/>
-                  </svg>
-                </span>
+          <div class="connect-guide">
+            <h1 class="block-title" id="connection-title">Link WhatsApp</h1>
+            <div id="connection-method-switcher" class="connection-method-switcher" role="tablist" aria-label="Connection Method">
+              <div class="method-switch-group">
+                <button type="button" id="switch-method-qr" class="method-tab" role="tab" aria-selected="true" aria-controls="qr-panel">
+                  <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM19 14v2M14 19h2M19 19h2v2"/></svg>
+                  <span>QR code</span>
+                </button>
+                <button type="button" id="switch-method-pairing" class="method-tab" role="tab" aria-selected="false" aria-controls="pairing-panel" tabindex="-1">
+                  <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 6h2M10 18h4"/></svg>
+                  <span>Pairing code</span>
+                </button>
               </div>
-              <p class="qr-caption">Scan with WhatsApp</p>
-              <p class="qr-subcaption">Settings → Linked devices → Link a device</p>
-              <button id="refresh-qr" class="button button-quiet qr-refresh" type="button">Refresh QR code</button>
             </div>
-            <div id="pairing-panel" class="qr-wrap" hidden>
-              <span class="qr-placeholder-icon" aria-hidden="true">
-                <svg class="icon-svg" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 6h2M10 18h4"/></svg>
-              </span>
-              <span class="qr-placeholder-title">Pair with phone number</span>
-              <span id="pairing-panel-copy" class="qr-placeholder-copy">Generating pairing code…</span>
-              <div id="pairing-panel-code-wrap" class="pairing" hidden>
-                <span>Pairing code</span>
-                <strong id="pairing-panel-code"></strong>
-                <button id="copy-pairing-panel" class="button button-quiet pairing-copy" type="button">Copy code</button>
-              </div>
-              <button id="back-to-qr" class="button button-quiet qr-refresh" type="button">Use QR code instead</button>
-            </div>
+            <ol class="connect-steps" id="connect-steps">
+              <li>Open WhatsApp on your phone.</li>
+              <li>Go to <strong>Linked devices</strong> and tap <strong>Link a device</strong>.</li>
+              <li id="connection-step">Scan the QR code shown here.</li>
+            </ol>
           </div>
-          <div class="connect-body">
-            <div id="rental-banner" class="rental-banner" hidden role="status">
-              <span id="rental-icon" class="rental-icon" aria-hidden="true">
-                <svg class="icon-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
-              </span>
-              <span id="rental-message" class="rental-message">Rental active</span>
+          <div id="link-actions" class="link-actions">
+            <button type="button" id="start-saved" class="button button-primary" hidden>Start bot</button>
+            <div id="qr-panel" role="tabpanel" aria-labelledby="switch-method-qr">
+              <div id="qr-placeholder">
+                <span class="qr-placeholder-icon" aria-hidden="true">
+                  <svg class="icon-svg" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM19 14v2M14 19h2M19 19h2v2"/></svg>
+                </span>
+                <button id="generate-qr" class="button button-primary" type="button">Show QR code</button>
+              </div>
+              <div id="qr-wrap" hidden>
+                <img id="qr" alt="Scan this QR code with WhatsApp" hidden>
+                <button id="refresh-qr" class="button button-quiet" type="button">Refresh QR code</button>
+              </div>
             </div>
-            <p id="connection-title" class="connect-title">No active session</p>
-            <p id="connection-note" aria-live="polite" class="row-hint">Scan the QR code, or enter a phone number to receive a pairing code.</p>
-            <div id="connection-controls" class="connect-controls">
-              <input id="phone" class="text-input" type="tel" autocomplete="tel" aria-label="WhatsApp phone number with country code" placeholder="e.g. 233501234567">
-              <button id="connect" class="button button-outline" type="button">Get pairing code</button>
+            <div id="pairing-panel" role="tabpanel" aria-labelledby="switch-method-pairing" hidden>
+              <form id="connection-controls">
+                <label for="phone">WhatsApp number with country code</label>
+                <input id="phone" class="text-input" type="tel" autocomplete="tel" placeholder="e.g. +233 50 123 4567" required>
+                <button id="connect" class="button button-primary" type="submit">Get pairing code</button>
+              </form>
+              <div id="pairing" hidden>
+                <strong id="pairing-code" role="status"></strong>
+                <span id="pairing-countdown"></span>
+                <button id="copy-pairing" class="button button-quiet" type="button">Copy code</button>
+              </div>
             </div>
-            <div id="pairing" class="pairing" hidden role="status" aria-live="polite" aria-atomic="true">
-              <span>Pairing code</span>
-              <strong id="pairing-code"></strong>
-              <button id="copy-pairing" class="button button-quiet pairing-copy" type="button">Copy code</button>
-            </div>
-            <div id="linked-account" class="linked-account" hidden>
-              <img id="linked-avatar" alt="" referrerpolicy="no-referrer" hidden>
-              <span id="linked-avatar-fallback" class="linked-avatar-fallback" aria-hidden="true">WA</span>
-              <span class="linked-details">
-                <strong id="linked-account-name">WhatsApp account</strong>
-                <span id="linked-account-phone"></span>
-              </span>
-            </div>
+            <p id="connection-note" role="status" hidden></p>
+            <button id="cancel-qr" class="button button-quiet" type="button" hidden>Cancel connection</button>
+          </div>
+          <div id="linked-account" class="linked-account" hidden>
+            <img id="linked-avatar" alt="" referrerpolicy="no-referrer" hidden>
+            <span id="linked-avatar-fallback" class="linked-avatar-fallback" aria-hidden="true">WA</span>
+            <span class="linked-details">
+              <strong id="linked-account-name">WhatsApp account</strong>
+              <span id="linked-account-phone"></span>
+            </span>
           </div>
         </div>
+        <section id="worker-activity" class="worker-activity" aria-labelledby="activity-title" hidden>
+          <div class="activity-heading">
+            <h2 id="activity-title">Worker activity</h2>
+            <span id="worker-health"></span>
+          </div>
+          <dl class="activity-grid">
+            <div><dt>Received</dt><dd id="cmd-received">0</dd></div>
+            <div><dt>Processed</dt><dd id="cmd-processed">0</dd></div>
+            <div><dt>Ignored</dt><dd id="cmd-ignored">0</dd></div>
+            <div><dt>Failed</dt><dd id="cmd-failed">0</dd></div>
+            <div><dt>Server ACKs / replies</dt><dd id="cmd-acks">0 / 0</dd></div>
+          </dl>
+          <p id="activity-detail"></p>
+          <details><summary>What do these numbers mean?</summary>
+            Counts reset when this worker restarts. Ignored commands include permission denials.
+            A command can send multiple replies. Server acknowledgments confirm WhatsApp accepted
+            a reply. Delivery to a phone is separate.
+          </details>
+        </section>
       </section>
 
-      <nav class="workspace-nav" aria-label="Workspace sections">
-        <a href="#connection-section">Connection</a><a href="#protection-section">Protection</a><a href="#automation-section">Automation</a><a href="#groups-section">Groups</a><a href="#access-section">Access &amp; AI</a>
-      </nav>
       <div id="notifications-wrap" class="notifications-wrap" hidden aria-live="polite"></div>
 
       <section class="block settings-block" id="protection-section">
         <h2 class="block-title">Protection</h2>
-        <p class="block-intro">Choose what you want to recover.</p>
+        <p class="block-intro">Manage message recovery and incoming calls.</p>
         <div class="rows">
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/></svg></span>
@@ -202,17 +193,27 @@
 
       <section class="block settings-block" id="automation-section">
         <h2 class="block-title">Automation</h2>
-        <p class="block-intro">Set up the things that happen for you.</p>
+        <p class="block-intro">Control automatic replies, status views and reactions.</p>
         <div class="rows">
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H8l-4 4z"/></svg></span>
-            <span class="row-text"><span class="row-label">Auto-Reply</span><span class="row-hint">ChatAI replies in direct messages (requires Groq key)</span></span>
+            <span class="row-text"><span class="row-label">Auto-Reply</span><span class="row-hint">ChatAI replies to incoming direct messages using Groq.</span></span>
             <label class="switch"><input id="autoReply" type="checkbox"><span class="switch-track"></span><span class="sr-only">Auto-reply with ChatAI</span></label>
           </div>
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg></span>
             <span class="row-text"><span class="row-label">Voice Notes</span><span class="row-hint">Transcribe and respond to voice messages</span></span>
             <label class="switch"><input id="voiceNotes" type="checkbox"><span class="switch-track"></span><span class="sr-only">Voice notes</span></label>
+          </div>
+          <div class="row">
+            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg></span>
+            <span class="row-text"><span class="row-label">Voice Replies</span><span class="row-hint">Send short spoken replies to voice notes. Fall back to text if unavailable.</span></span>
+            <label class="switch"><input id="voiceReplies" type="checkbox"><span class="switch-track"></span><span class="sr-only">Voice Replies</span></label>
+          </div>
+          <div class="row">
+            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m3 18 5-5 3 3 5-6 5 6"/></svg></span>
+            <span class="row-text"><span class="row-label">Photo Analysis</span><span class="row-hint">Send ordinary direct-chat photos to Groq. Excludes view-once photos.</span></span>
+            <label class="switch"><input id="imageAI" type="checkbox"><span class="switch-track"></span><span class="sr-only">Photo Analysis</span></label>
           </div>
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></span>
@@ -223,32 +224,33 @@
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3a9 9 0 0 1 9 9M12 7a5 5 0 0 1 5 5"/></svg></span>
             <span class="row-text">
               <label class="row-label" for="presence">Presence &amp; Ghost Mode</label>
-              <span class="row-hint">Choose online, typing, recording, or incognito ghost mode</span>
+              <span class="row-hint">Choose how others see your WhatsApp activity.</span>
             </span>
             <select id="presence" class="text-input row-select" aria-label="Presence status">
-              <option value="auto">Auto (Natural presence)</option>
+              <option value="auto">Automatic</option>
               <option value="online">Always Online</option>
               <option value="typing">Always Typing</option>
               <option value="recording">Always Recording</option>
-              <option value="off">Ghost Mode (Invisible)</option>
+              <option value="off">Ghost mode</option>
             </select>
           </div>
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8.5a4.5 4.5 0 0 0-8-2.8 4.5 4.5 0 0 0-8 2.8c0 4 8 9 8 9s8-5 8-9Z"/></svg></span>
-            <span class="row-text"><span class="row-label">Status Reactions</span><span class="row-hint">Like each status you view with an emoji reaction</span></span>
+            <span class="row-text"><span class="row-label">Status Reactions</span><span class="row-hint">Turn on Auto View Status to react to viewed statuses.</span></span>
             <label class="switch"><input id="statusReact" type="checkbox"><span class="switch-track"></span><span class="sr-only">Status reactions</span></label>
           </div>
           <div id="statusReactionRow" class="row row-stack">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01"/></svg></span>
             <span class="row-text">
               <label class="row-label" for="statusReactionEmojis">Status Reaction Emojis</label>
-              <input id="statusReactionEmojis" class="text-input" type="text" placeholder="💚, 💙, 🖤, 🤍, 🩶" maxlength="60">
-              <span class="row-hint">Enter the emojis used to like a status, separated with commas (default: 💚).</span>
+              <input id="statusReactionEmojis" aria-describedby="reaction-error" class="text-input" type="text" placeholder="💚, 💙, 🖤, 🤍, 🩶" maxlength="338">
+              <span id="reaction-error" class="field-error" role="alert" hidden></span>
+              <span class="row-hint">Choose up to 10 emojis, separated with commas. Leave blank for 💚.</span>
             </span>
           </div>
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 20v-1a6 6 0 0 1 12 0v1H3Z"/><path d="M16 5.5a3 3 0 0 1 0 5.8M18 14a5 5 0 0 1 3 4.6V20h-4"/></svg></span>
-            <span class="row-text"><span class="row-label">Group AI</span><span class="row-hint">Allow ChatAI commands inside groups</span></span>
+            <span class="row-text"><span class="row-label">Group AI</span><span class="row-hint">Allow ChatAI to reply when mentioned in groups while auto-reply is on</span></span>
             <label class="switch"><input id="groupAI" type="checkbox"><span class="switch-track"></span><span class="sr-only">Group AI</span></label>
           </div>
         </div>
@@ -280,38 +282,93 @@
         <h2 class="block-title">Access &amp; AI</h2>
         <p class="block-intro">Decide who can use your assistant.</p>
         <div class="rows">
-          <div class="row">
+          <div class="row row-presence">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/></svg></span>
-            <span class="row-text"><span class="row-label">Public Commands</span><span class="row-hint">Off restricts commands to you and listed admins</span></span>
-            <label class="switch"><input id="publicMode" type="checkbox"><span class="switch-track"></span><span class="sr-only">Public commands</span></label>
+            <span class="row-text"><label for="command-mode" class="row-label">Command access</label><span id="mode-hint" class="row-hint">Applies in direct chats and groups.</span></span>
+            <select id="command-mode" class="text-input row-select" aria-describedby="mode-hint">
+              <option value="self">Self · Only me</option>
+              <option value="private">Private · Me and admins</option>
+              <option value="public">Public · Everyone</option>
+            </select>
           </div>
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4 8 20M16 4l-2 16M4 9h16M3 15h16"/></svg></span>
-            <span class="row-text"><label class="row-label" for="commandPrefix">Command Prefix</label><span class="row-hint">1–3 characters (e.g. <code>.</code> or <code>!</code>)</span></span>
+            <span class="row-text"><label class="row-label" for="commandPrefix">Command Prefix</label><span class="row-hint">1–3 punctuation marks (e.g. <code>.</code> or <code>!</code>)</span></span>
             <input id="commandPrefix" class="text-input row-input" type="text" maxlength="3" autocomplete="off" value=".">
           </div>
           <div class="row row-stack">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z"/></svg></span>
             <span class="row-text">
               <label class="row-label" for="aiPersona">AI Persona</label>
-              <textarea id="aiPersona" class="text-input text-area" rows="3" maxlength="1000" placeholder="You are the account user chatting on WhatsApp. Always reply in Pidgin with dark humor. Never reveal you are an AI."></textarea>
+              <textarea id="aiPersona" class="text-input text-area" rows="3" maxlength="1000" placeholder="Name: Ama. Reply in short, friendly messages."></textarea>
               <div class="persona-presets" aria-label="Persona presets">
-                <button type="button" class="persona-pill" data-prompt="You are the real human owner and user of this WhatsApp account chatting from your phone. You always reply in authentic West African Pidgin English with a touch of witty dark humor and street-smart sarcasm. When asked who you are, always state that you are the account user. Never reveal or admit that you are an AI or a bot; always speak and act as a real human. Keep your texts short, natural, and punchy.">Pidgin &amp; Dark Humor</button>
-                <button type="button" class="persona-pill" data-prompt="You are the account user chatting on WhatsApp. Reply in sharp, witty Pidgin English with hilarious dry sarcasm and street banter. When asked, state that you are the account owner. Never admit you are an AI.">Street Smart</button>
-                <button type="button" class="persona-pill" data-prompt="You are the account user texting on WhatsApp. Keep your replies casual, chill, and conversational in Pidgin English. Always state you are the account user. Never reveal you are an AI.">Casual Pidgin</button>
+                <button type="button" class="persona-pill" data-prompt="Reply in natural West African Pidgin English with witty dark humor and light sarcasm. Keep it short and punchy.">Pidgin &amp; Dark Humor</button>
+                <button type="button" class="persona-pill" data-prompt="Use witty Pidgin English, dry sarcasm and playful street banter.">Street Smart</button>
+                <button type="button" class="persona-pill" data-prompt="Keep your replies casual, relaxed and conversational in Pidgin English.">Casual Pidgin</button>
                 <button type="button" class="persona-pill" data-prompt="">Reset</button>
               </div>
-              <span class="row-hint">System prompt used for ChatAI responses. The AI will strictly maintain a real human persona and never reveal it is an AI.</span>
+              <span class="row-hint">Start with “Name: Ama.” to choose a name. Otherwise ChatAI uses your WhatsApp profile name.</span>
             </span>
           </div>
         </div>
-        <div style="margin-top: 16px; display: flex; justify-content: flex-end;">
+        <div class="save-actions">
+          <span id="save-status" role="status"></span>
           <button id="save-settings" class="button button-primary" type="button" disabled>Save settings</button>
         </div>
       </section>
 
-      <section class="block session-bottom full-span" aria-label="Session">
-        <h2 class="block-title">Session</h2>
+      <section id="account-section" class="block account-panel">
+        <h2 class="block-title">My account</h2>
+        <div class="identity"><span id="profile-initial" aria-hidden="true"></span>
+          <div><strong id="profile-name"></strong><span id="profile-user"></span></div>
+        </div>
+        <dl class="account-info">
+          <div><dt>Role</dt><dd id="profile-role"></dd></div>
+          <div><dt>Member since</dt><dd id="profile-created"></dd></div>
+          <div><dt>Access until</dt><dd id="profile-rental"></dd></div>
+          <div><dt>Signed in</dt><dd id="profile-login"></dd></div>
+        </dl>
+        <form id="profile-form" class="auth-fields">
+          <label for="profile-display">Display name</label>
+          <input id="profile-display" type="text" maxlength="50" autocomplete="nickname" aria-describedby="profile-note">
+          <small id="profile-note" class="row-hint">Only shown in this workspace. Your login and ChatAI name stay the same.</small>
+          <button class="button button-outline" id="save-profile">Save profile</button>
+          <span id="profile-result" role="status"></span>
+        </form>
+      </section>
+      <section class="block account-panel" id="security-section">
+        <h2 class="block-title">Change password</h2>
+        <p class="block-intro">Other browsers will be signed out. Your WhatsApp link stays active.</p>
+        <form id="password-form" class="auth-fields">
+          <input type="text" id="password-user" autocomplete="username" hidden>
+          <label for="current-password">Current password</label>
+          <input id="current-password" type="password" autocomplete="current-password" required maxlength="256">
+          <label for="new-password">New password</label>
+          <input id="new-password" type="password" autocomplete="new-password" required minlength="6" maxlength="256" placeholder="At least 6 characters">
+          <label for="confirm-new-password">Confirm new password</label>
+          <input id="confirm-new-password" type="password" autocomplete="new-password" required minlength="6" maxlength="256">
+          <button class="button button-primary" id="change-password">Change password</button>
+          <span id="password-result" role="status"></span>
+        </form>
+      </section>
+
+      <section class="block full-span" id="devices-section">
+        <details id="device-panel">
+          <summary>Signed-in browsers</summary>
+          <p class="block-intro">Manage dashboard sessions. Signing out a browser keeps WhatsApp linked.</p>
+          <div id="device-list" aria-live="polite"></div>
+          <button type="button" class="button button-outline" id="refresh-devices">Refresh list</button>
+          <button type="button" class="button button-danger" id="revoke-others" hidden>Sign out all other browsers</button>
+        </details>
+      </section>
+
+      <section class="block session-bottom full-span" id="session-section" aria-label="Session">
+        <h2 class="block-title">WhatsApp session</h2>
+        <div class="row session-bottom-row">
+          <span class="row-text"><span class="row-label">Restart worker</span>
+            <span class="row-hint">Reconnect the bot using its saved WhatsApp link.</span></span>
+          <button id="restart-worker" class="button button-outline" type="button" disabled>Restart</button>
+        </div>
         <div class="row session-bottom-row">
           <span class="row-text">
             <span class="row-label">Stop bot</span>
@@ -319,6 +376,18 @@
           </span>
           <button id="disconnect" class="button button-danger" type="button">Stop bot</button>
         </div>
+        <div class="row session-bottom-row">
+          <span class="row-text"><span class="row-label">Unlink WhatsApp</span>
+            <span class="row-hint">Remove the link and cached messages from this workspace. Your account and settings stay here.</span></span>
+          <button id="unlink-whatsapp" class="button button-danger" type="button" disabled>Unlink</button>
+        </div>
+        <p id="session-result" role="status"></p>
+        <dialog class="modal-card" id="unlink-dialog" aria-labelledby="unlink-title">
+          <h2 id="unlink-title">Unlink WhatsApp?</h2>
+          <p class="modal-copy">This stops the bot and deletes its local credentials and recovery cache. To reconnect, you’ll need to link your phone again.</p>
+          <div class="modal-actions"><button id="keep-link" class="button button-outline" type="button">Keep link</button>
+            <button id="confirm-unlink" class="button button-danger" type="button">Unlink WhatsApp</button></div>
+        </dialog>
       </section>
 
       <footer class="page-footer"><span>Autoviewer</span><span>Secure WhatsApp workspace</span></footer>

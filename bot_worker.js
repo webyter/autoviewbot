@@ -10,20 +10,30 @@ process.umask(0o077);
 const P = require('pino');
 const fs = require('fs');
 const path = require('path');
-const { askGroq, clearHistory, transcribeVoice } = require('./lib/groqAI');
+const { canAutoReply, groupRoster, participantSucceeded, samePhone } = require('./lib/command-access');
+const { ordinaryMedia, imageData } = require('./lib/chat-media');
+const { transcribeNote } = require('./lib/media');
+const { ownerName, groupPrompt, chatIntent } = require('./lib/chat-identity');
+const { createGroqAI } = require('./lib/groqAI');
+const { commandContentStyle } = require('./lib/command-style');
 const { RecoveryCache } = require('./lib/store');
 // Dot-command engine — ported from the GitHub version (see commands.js header).
 const makeHandleOwnerCommand = require('./commands');
-const { parseCommand, commandDeduper } = require('./lib/command-parser');
+const { commandContent, parseCommand, commandDeduper, hasCommandPrefix } = require('./lib/command-parser');
+// Every call owns one account lifetime. Keep mutable state inside this scope.
+function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary = () => import('baileys') }) {
+if (!/^[a-z0-9]{2,20}$/.test(userId)) throw new Error('Invalid account name');
+const console = { log: logFwd, warn: logFwd, error: logFwd };
 const acceptCommand = commandDeduper();
-let commandTail = Promise.resolve();
-let commandsPending = 0;
+const acceptAI = commandDeduper(300000, 1024);
+const activity = require('./lib/command-activity').createActivity(data => sendToParent({ type: 'ACTIVITY', data }));
+// Keep settings and moderation operations serialized across the account.
+// Slow work in one chat must not block basic replies in unrelated chats.
+const { resolveCommand } = require('./lib/command-registry');
 const settingsRequests = new Map();
+const notificationReceipts = new Map();
 
-const userId = process.argv[2];
-if (!userId) process.exit(1);
-
-let pendingPhoneNumber = process.argv[3] ? String(process.argv[3]).replace(/\D/g, '') : null;
+let pendingPhoneNumber = phone ? String(phone).replace(/\D/g, '') : null;
 let isPairingCodeRequested = false;
 let pairingReadySocket = null;
 
@@ -43,7 +53,7 @@ let jidNormalizedUser = (jid) => {
 
 async function loadBaileys() {
     if (!Baileys) {
-        Baileys = await import('baileys');
+        Baileys = await loadLibrary();
         if (typeof Baileys.makeWASocket !== 'function' && typeof Baileys.default === 'function') Baileys = { ...Baileys, makeWASocket: Baileys.default };
         if (Baileys.jidNormalizedUser) jidNormalizedUser = Baileys.jidNormalizedUser;
     }
@@ -139,9 +149,9 @@ async function resolveAuthorJid(sock, key) {
 // 3. Sends 'played' receipt for media stories (videos/audios)
 // 4. Calls Baileys native readMessages with raw m.key and candidate author key
 async function markStatusAsViewed(sock, m) {
-    if (!sock || !m || !m.key || m.key.remoteJid !== 'status@broadcast') return;
+    if (!sock || !m?.key?.id || m.key.remoteJid !== 'status@broadcast') return false;
     const statusId = m.key.id;
-    if (!statusId) return;
+    let sent = false;
 
     const selfJid = sock.authState?.creds?.me?.id ? jidNormalizedUser(sock.authState.creds.me.id) : (sock.user?.id ? jidNormalizedUser(sock.user.id) : null);
     const selfLid = sock.authState?.creds?.me?.lid ? jidNormalizedUser(sock.authState.creds.me.lid) : (sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null);
@@ -159,9 +169,7 @@ async function markStatusAsViewed(sock, m) {
         m.key.fromMe ? selfLid : null
     ].filter(j => j && j !== 'status@broadcast' && !j.endsWith('@g.us'))));
 
-    if (candidates.length === 0 && rawParticipant) {
-        candidates.push(rawParticipant);
-    }
+    if (!candidates.length) return false;
 
     // 1. Direct receipts for all candidate representations of the participant
     for (const p of candidates) {
@@ -169,6 +177,7 @@ async function markStatusAsViewed(sock, m) {
         try {
             if (typeof sock.sendReceipt === 'function') {
                 await sock.sendReceipt('status@broadcast', p, [statusId], 'read');
+                sent = true;
             }
         } catch (e) {
             console.error(`[Status] sendReceipt (read) to ${p.split('@')[0]} failed:`, e.message);
@@ -210,6 +219,7 @@ async function markStatusAsViewed(sock, m) {
 
     try {
         await sock.readMessages([baseKey]);
+        sent = true;
     } catch (e) {
         console.error('[Status] readMessages (baseKey) failed:', e.message);
     }
@@ -218,13 +228,13 @@ async function markStatusAsViewed(sock, m) {
     if (authorJid && authorJid !== baseKey.participant) {
         try {
             await sock.readMessages([{ ...baseKey, participant: authorJid }]);
+            sent = true;
         } catch (e) {
             console.error('[Status] readMessages (author key) failed:', e.message);
         }
     }
 
-    const displayNum = (authorJid || rawParticipant || 'me').split('@')[0];
-    console.log(`[Status] Viewed: ${displayNum}${m.key.fromMe ? ' (own status)' : ''} (${statusId})`);
+    return sent;
 }
 
 // Fingerprint a message's content — used to dedup status delete alerts.
@@ -311,15 +321,6 @@ async function prepareRecoveredContent(sock, oldMsg, displayJid, isStatus) {
     return { raw: oldMsg, cleanup: null };
 }
 
-async function recoverDeletedContent(sock, ownerJid, oldMsg, displayJid, isStatus) {
-    const rec = await prepareRecoveredContent(sock, oldMsg, displayJid, isStatus);
-    try {
-        if (rec?.msg) return await sock.sendMessage(ownerJid, rec.msg);
-        if (rec?.raw) return await copyNForward(sock, ownerJid, rec.raw);
-    } finally {
-        if (rec?.cleanup) rec.cleanup();
-    }
-}
 const copyNForward = require('./lib/forward');
 
 // Benign libsignal noise: "Bad MAC" = a decryption retry that WhatsApp
@@ -330,7 +331,7 @@ const BENIGN_PATTERNS = [/Decrypted.*closed session/, /Closing open session/];
 // One heal attempt per JID — a broken session either heals on the first
 // forced key exchange or the problem isn't a stale session.
 const healedSessions = new Set();
-const logFwd = (...args) => {
+function logFwd(...args) {
     try {
         // Join ALL arguments: console.error('x', e.message) is the common
         // shape and forwarding only the first arg silently dropped the
@@ -343,14 +344,11 @@ const logFwd = (...args) => {
             return String(a);
         }).join(' ');
         if (BENIGN_PATTERNS.some(p => p.test(str))) return;
-        process.send({ type: 'LOG', data: str });
+        send({ type: 'LOG', data: str });
     } catch {}
-};
-console.log = logFwd;
-console.warn = logFwd;
-console.error = logFwd;
+}
 
-const SETTINGS_KEYS = ['autoreply', 'autostatus', 'statusReact', 'reactEmojis', 'antideleteMsg', 'antideleteStatus', 'antiTagStatus', 'antivv', 'presence', 'mode', 'anticall', 'botName', 'botInstructions', 'antilink', 'groupAdmin', 'groupChatAI', 'allow', 'block', 'persona', 'admins', 'commandPrefix', 'voiceNotes'];
+const { WORKER_SETTINGS_KEYS: SETTINGS_KEYS, DEFAULT_REACTIONS, workerSettingsPayload } = require('./lib/worker-settings');
 let userSettings = {
     autoreply: false,
     autostatus: true,
@@ -360,11 +358,11 @@ let userSettings = {
     antilink: false,
     groupAdmin: false,
     groupChatAI: false,
-    voiceNotes: false,
+    voiceNotes: false, imageAI: false, voiceReplies: false,
     commandPrefix: '.',
-    reactEmojis: '❤️,🖤,💚,🤍,💙,🩷,🩵',
+    reactEmojis: DEFAULT_REACTIONS.join(','),
     presence: 'auto',
-    mode: 'self',       // command access: self (owner/admins) or public
+    mode: 'self',       // owner only, private with admins, or public
     anticall: false,
     botName: '',
     botInstructions: '',
@@ -375,19 +373,24 @@ let userSettings = {
     admins: [],     // trusted numbers that may run bot commands
 };
 
+function applySettings(settings) {
+    const previousPersona = userSettings.botInstructions || userSettings.persona;
+    const wasEnabled = userSettings.autoreply;
+    for (const key of SETTINGS_KEYS) {
+        if (Object.hasOwn(settings, key) && settings[key] !== undefined) userSettings[key] = settings[key];
+    }
+    if (previousPersona !== (userSettings.botInstructions || userSettings.persona) ||
+        (wasEnabled && !userSettings.autoreply)) ai.clearAllHistory();
+}
+
 function refreshSettings() {
+    if (initialSettings) return;
     try {
         if (fs.existsSync(DB_PATH)) {
             const db = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
             if (db[userId]) {
-                for (const key of SETTINGS_KEYS) {
-                    if (key in db[userId]) userSettings[key] = db[userId][key];
-                }
-                // Backward-compat: legacy single 'antidelete' -> split flags
-                if ('antidelete' in db[userId]) {
-                    if (!('antideleteMsg' in db[userId])) userSettings.antideleteMsg = db[userId].antidelete;
-                    if (!('antideleteStatus' in db[userId])) userSettings.antideleteStatus = db[userId].antidelete;
-                }
+                applySettings(workerSettingsPayload(db[userId]));
+                userSettings.mode = require('./lib/command-access').accessMode(db[userId]);
             }
         }
     } catch (e) {
@@ -396,68 +399,42 @@ function refreshSettings() {
 }
 
 function sendToParent(msg) {
-    try { process.send(msg); } catch {}
+    try { send(msg); } catch {}
 }
 
-// proto is destructured inside start(); captured here for the command module.
-let _proto = null;
+const ai = createGroqAI();
+const { askGroq, clearHistory, transcribeVoice, getGroqStatus } = ai;
 const handleOwnerCommand = makeHandleOwnerCommand({
     userSettings,
     sendToParent,
     persistSettings: changes => new Promise(resolve => {
-        if (!process.connected || settingsRequests.size >= 8) return resolve(false);
+        if (shuttingDown || settingsRequests.size >= 8) return resolve(false);
         const requestId = require('node:crypto').randomUUID();
         const timer = setTimeout(() => { settingsRequests.delete(requestId); resolve(false); }, 10000);
         settingsRequests.set(requestId, { resolve, timer });
-        try { process.send({ type: 'UPDATE_SETTINGS', changes, requestId }, err => { if (err) { clearTimeout(timer); settingsRequests.delete(requestId); resolve(false); } }); }
+        try { send({ type: 'UPDATE_SETTINGS', changes, requestId }, err => { if (err) { clearTimeout(timer); settingsRequests.delete(requestId); resolve(false); } }); }
         catch { clearTimeout(timer); settingsRequests.delete(requestId); resolve(false); }
     }),
     loadBaileys,
     clearHistory,
     getCurrentSocket: () => currentSocket,
-    // Facades that fall back to the durable cache when the in-memory map
-    // misses (e.g. after a restart) — this is what makes `.vv` / `.save`
-    // work for media that arrived before the bot was restarted.
     getStatusStore: () => _statusStoreFacade,
     getMsgStore: () => _msgStoreFacade,
     markStatusAsViewed: (sock, m) => markStatusAsViewed(sock, m),
     getOwnerJid: () => _ownerJid,
-    getProto: () => _proto,
     copyNForward: require('./lib/forward'),
-    historyKey: require('./lib/groqAI').historyKey
+    historyKey: ai.historyKey
 });
 
 const _msgStoreFacade = {
-    get size() { return _msgStore.size; },
-    has(id) { return _msgStore.has(id) || !!_recoveryCache.getMessage(id); },
-    get(id) {
-        const hit = _msgStore.get(id);
-        if (hit) return hit;
-        const e = _recoveryCache.getMessage(id);
-        if (!e) return undefined;
-        return { key: e.key, message: e.message, participant: e.key?.participant || '' };
-    },
-    delete(id) { _msgStore.delete(id); }
+    has: id => _recoveryCache.hasMessage(id),
+    get: id => _recoveryCache.getMessage(id)
 };
 const _statusStoreFacade = {
-    get size() { return _statusMsgStore.size; },
-    has(id) { return _statusMsgStore.has(id) || !!_recoveryCache.getStatus(id); },
-    get(id) {
-        const hit = _statusMsgStore.get(id);
-        if (hit) return hit;
-        const e = _recoveryCache.getStatus(id);
-        if (!e) return undefined;
-        // ts matters: `.save` picks the NEWEST status, so a restored entry
-        // without its original timestamp would look like "just now".
-        return { key: e.key, message: e.message, participant: e.key?.participant || '', ts: e.ts };
-    },
-    *values() {
-        for (const v of _statusMsgStore.values()) yield v;
-        for (const e of _recoveryCache.listStatuses()) {
-            if (_statusMsgStore.has(e.id)) continue;
-            yield { key: e.key, message: e.message, participant: e.key?.participant || '', ts: e.ts };
-        }
-    }
+    get size() { return _recoveryCache.statuses.size; },
+    has: id => _recoveryCache.hasStatus(id),
+    get: id => _recoveryCache.getStatus(id),
+    values: () => _recoveryCache.statusEntries()
 };
 
 let presenceTimer = null;       // presence re-assert for typing/recording + online
@@ -561,8 +538,18 @@ async function triggerPairingCode(sock, phone) {
     }
 }
 
-process.on('message', async (msg) => {
+async function receive(msg) {
+    if (shuttingDown) return;
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'UNLINK') {
+        const sock = currentSocket;
+        let ok = false;
+        try {
+            if (sock?.logout) { await sock.logout(); ok = true; }
+        } catch { /* The manager still removes local credentials after exit. */ }
+        sendToParent({type:'UNLINK_RESULT', ok});
+        return;
+    }
     if (msg.type === 'SETTINGS_ACK') {
         const request = settingsRequests.get(msg.requestId);
         if (!request) return;
@@ -570,25 +557,27 @@ process.on('message', async (msg) => {
         settingsRequests.delete(msg.requestId);
         request.resolve(msg.ok === true);
         if (msg.ok && msg.settings) {
-            for (const key of SETTINGS_KEYS) if (Object.hasOwn(msg.settings, key)) userSettings[key] = msg.settings[key];
+            applySettings(msg.settings);
             if ('presence' in msg.settings && currentSocket) applyPresence(currentSocket);
         }
-        return;
-    }
-    if (msg.type === 'GROQ_API_KEY') {
-        if (msg.key) process.env.GROQ_API_KEY = msg.key;
-        else delete process.env.GROQ_API_KEY;
         return;
     }
     if (msg.type === 'SEND_NOTIFICATION') {
         const text = msg.text || '';
         const ownerJid = _ownerJid || (currentSocket?.authState?.creds?.me?.id ? jidNormalizedUser(currentSocket.authState.creds.me.id) : null);
         if (currentSocket && ownerJid && text) {
-            currentSocket.sendMessage(ownerJid, { text })
-                .then(() => {
-                    sendToParent({ type: 'NOTIFICATION_DELIVERED', notificationId: msg.notificationId });
-                })
-                .catch((e) => console.error(`[Worker:${userId}] Notification send failed:`, e.message));
+            // Register before sending because an acknowledgement can arrive during relay.
+            const sock = currentSocket;
+            let messageId;
+            try {
+                messageId = Baileys.generateMessageIDV2(sock.user?.id);
+                if (notificationReceipts.size >= 256) notificationReceipts.delete(notificationReceipts.keys().next().value);
+                notificationReceipts.set(messageId, { id: msg.notificationId, expires: Date.now() + 3600000 });
+                await sock.sendMessage(ownerJid, { text }, { messageId });
+            } catch (e) {
+                notificationReceipts.delete(messageId);
+                console.error(`[Worker:${userId}] Notification send failed:`, e.message);
+            }
         }
         return;
     }
@@ -598,18 +587,20 @@ process.on('message', async (msg) => {
         return;
     }
     if (msg.type !== 'SETTINGS' || !msg.settings || typeof msg.settings !== 'object') return;
-    for (const key of SETTINGS_KEYS) {
-        if (key in msg.settings && msg.settings[key] !== undefined) userSettings[key] = msg.settings[key];
-    }
+    applySettings(msg.settings);
     if ('presence' in msg.settings && currentSocket) {
         applyPresence(currentSocket);
     }
     sendToParent({ type: 'LOG', data: 'Settings updated' });
-});
+}
 
 
-// Load initial
-refreshSettings();
+// Managed workers receive only their own settings. Standalone workers use the file.
+if (initialSettings) {
+    for (const key of SETTINGS_KEYS) {
+        if (Object.hasOwn(initialSettings, key)) userSettings[key] = initialSettings[key];
+    }
+} else refreshSettings();
 
 let retryCount = 0;
 const MAX_RETRIES = 15;
@@ -622,18 +613,15 @@ let hasSession = false; // set to true once we've had a successful login
 let starting = false;
 let startingTimer = null;
 let reconnectTimer = null;
+let replayTimer = null;
 let currentSocket = null;
 let shuttingDown = false;
 let pendingCredentialWrites = Promise.resolve();
+const keyWrites = new Set();
 let _ownerJid = null;           // linked account's real PN jid (LID-safe), set in start()
 
 // Hoisted state that survives reconnect cycles
-const _msgStore = new Map();       // recent 1:1/group messages for anti-delete
-const _statusMsgStore = new Map(); // recent status deliveries for anti-delete
-// Durable (disk-backed) mirror of the two caches above. The in-memory maps
-// stay the hot path; the file is the cold copy that survives a restart, so
-// `.vv` and anti-delete can still recover a message that arrived before the
-// bot was restarted (see lib/store.js).
+// A single bounded snapshot serves live lookups and recovery after restart.
 let recoveryCacheLoaded = false;
 const _recoveryCache = new RecoveryCache({
     file: path.join(sessionDir, 'recovery-cache.json'),
@@ -646,11 +634,13 @@ const _reactedStatus = new Map();  // status content signature -> ts (one reacti
 const STATUS_REACT_TTL = 60 * 60 * 1000; // dedup window for one status reaction
 const antilinkWarns = new Map(); // anti-link: "jid:sender" -> strike count (1-2=warned, 3=kick)
 const aiReplyCooldown = new Map(); // cooldown key -> last reply timestamp
-const aiRepliesInFlight = new Set();
+const aiRepliesInFlight = new Map();
 const MAX_AI_IN_FLIGHT = 2;
 const AI_REPLY_COOLDOWN_MS = 4000;
-setInterval(() => {
+const cleanupTimer = setInterval(() => {
     const now = Date.now();
+    _recoveryCache.purgeExpired();
+    for (const [key, row] of antilinkWarns) if (row.expires <= now) antilinkWarns.delete(key);
     for (const [k, t] of aiReplyCooldown) if (now - t > 60000) aiReplyCooldown.delete(k);
 }, 60000).unref?.();
 
@@ -658,25 +648,10 @@ setInterval(() => {
 // Periodic in-memory cache purge (every 2 days) so long-running bots don't
 // accumulate message/LID/heal state forever. Purely in-memory: auth/session
 // files and settings are untouched, so the bot stays linked and connected.
-// Low-frequency telemetry avoids per-request process inspection.
-let lastCpu = process.cpuUsage();
-let lastCpuAt = process.hrtime.bigint();
-function publishMetrics() {
-    const now = process.hrtime.bigint(), cpu = process.cpuUsage();
-    const elapsed = Number(now - lastCpuAt) / 1000;
-    const delta = (cpu.user - lastCpu.user) + (cpu.system - lastCpu.system);
-    lastCpu = cpu; lastCpuAt = now;
-    const mem = process.memoryUsage();
-    sendToParent({ type: 'METRICS', rss: mem.rss / 1048576, heapUsed: mem.heapUsed / 1048576, cpuPercent: elapsed > 0 ? delta / elapsed * 100 : 0 });
-}
-setInterval(publishMetrics, 30000).unref();
-
 const CACHE_PURGE_MS = 2 * 24 * 60 * 60 * 1000;
 const cachePurgeTimer = setInterval(() => {
     _lidPnCache.clear();
     healedSessions.clear();
-    _msgStore.clear();
-    _statusMsgStore.clear();
     _revokedIds.clear();
     _alertedStatus.clear();
     _reactedStatus.clear();
@@ -692,15 +667,18 @@ async function start() {
     // account waiting for its first QR, slow WA version fetch, ...)
     sendToParent({ type: 'STATUS', status: 'connecting', newAttempt: true });
     clearTimeout(startingTimer);
-    startingTimer = setTimeout(() => { starting = false; }, 90000);
+    startingTimer = setTimeout(() => {
+        if (shuttingDown || !starting) return;
+        sendToParent({ type: 'CRASH', kind: 'startup', message: 'No WhatsApp connection or pairing challenge within 90 seconds.' });
+        void stop(1);
+    }, 90000);
 
     const Baileys = await loadBaileys();
-    const { makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, isJidNewsletter, isLidUser, proto } = Baileys;
-    _proto = proto;
+    if (shuttingDown) return;
+    const { makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, isJidNewsletter, proto } = Baileys;
 
     // Reload settings in case they changed while we were disconnected
     refreshSettings();
-    publishMetrics();
 
     // Restore the durable recovery cache (media that arrived before the last
     // restart is still recoverable — WhatsApp keeps it on the sender's device).
@@ -720,60 +698,35 @@ async function start() {
 
     // Clean up old socket if hanging
     if (currentSocket) {
-        try { currentSocket.ev?.removeAllListeners(); } catch {}
-        try { currentSocket.ws?.close(); } catch {}
+        const previous = currentSocket;
         currentSocket = null;
+        try { previous.ev?.removeAllListeners(); } catch {}
+        try { await previous.end(undefined); } catch {}
+        if (shuttingDown) return;
     }
 
-        // Prune session bloat — app-state-sync keys + stale pre-keys/sessions accumulate forever
-        try {
-            const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-            const prekeyCutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
-            const files = fs.readdirSync(sessionDir);
-            // (audit L17) Pre-key cap must be deterministic: sort by mtime and
-            // keep the newest 1000. The old nested condition deleted on
-            // count>2000 regardless of age and never on 1000<count<=2000, so
-            // the two thresholds contradicted each other and stale pre-keys
-            // piled up until decryption failures.
-            const prekeys = [];
-            for (const f of files) {
-                if (f.startsWith('pre-key-')) {
-                    try { prekeys.push({ f, mtime: fs.statSync(path.join(sessionDir, f)).mtimeMs }); } catch {}
-                }
-            }
-            if (prekeys.length > 1000) {
-                prekeys.sort((a, b) => a.mtime - b.mtime); // oldest first
-                for (let i = 0; i < prekeys.length - 1000; i++) {
-                    try { fs.rmSync(path.join(sessionDir, prekeys[i].f)); } catch {}
-                }
-            }
-            for (const f of files) {
-                const isAppState = f.startsWith('app-state-sync-key-');
-                const isPreKey = f.startsWith('pre-key-');
-                const isSession = f.startsWith('session-');
-                if (!isAppState && !isPreKey && !isSession) continue;
-                try {
-                    const fp = path.join(sessionDir, f);
-                    const st = fs.statSync(fp);
-                    if (isAppState && st.mtimeMs < cutoff) fs.rmSync(fp);
-                    else if (!isAppState && st.mtimeMs < prekeyCutoff) fs.rmSync(fp);
-                } catch {}
-            }
-        // LID cache cleanup — prevent unbounded growth (also cleaned on set, but periodic full prune)
-        if (_lidPnCache.size > 500) {
-            const toDelete = _lidPnCache.size - 500;
-            let i=0;
-            for (const k of _lidPnCache.keys()) {
-                if (i++ >= toDelete) break;
-                _lidPnCache.delete(k);
-            }
-        }
-    } catch {}
-
+    // Baileys owns key lifetimes. Last modification time cannot establish
+    // whether a session or pre-key is still required by another device.
+    await Promise.allSettled([pendingCredentialWrites, ...keyWrites]);
+    if (shuttingDown) return;
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+    if (shuttingDown) return;
+
+    // A replacement may start in this process immediately after stop. Wait
+    // for queued Signal key writes and reject late writes from a retired socket.
+    let retired = false;
+    if (state.keys?.set) {
+        const saveKeys = state.keys.set.bind(state.keys);
+        state.keys.set = async changes => {
+            if (shuttingDown || retired) throw new Error('Account socket has stopped');
+            const pending = saveKeys(changes);
+            keyWrites.add(pending);
+            try { return await pending; } finally { keyWrites.delete(pending); }
+        };
+    }
 
     // Detect if we have an existing session (previously logged in)
-    hasSession = state.creds?.registered === true;
+    hasSession = require('./lib/account-policy').linkedCredentials(state.creds);
     pairingReadySocket = null;
     isPairingCodeRequested = false;
 
@@ -828,6 +781,7 @@ async function start() {
     });
 
     sock.ev.on('creds.update', () => {
+        if (shuttingDown || retired || currentSocket !== sock) return;
         pendingCredentialWrites = pendingCredentialWrites.then(() => saveCreds()).catch(e => {
             console.error('Failed to save credentials:', e.message);
             sendToParent({ type: 'ERROR', code: 500, message: 'Could not save WhatsApp credentials. Check disk permissions and space.' });
@@ -837,8 +791,10 @@ async function start() {
     sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
 
-        if (currentSocket !== sock) return;
+        if (shuttingDown || retired || currentSocket !== sock) return;
         if (qr) {
+            clearTimeout(startingTimer);
+            startingTimer = null;
             pairingReadySocket = sock;
             if (pendingPhoneNumber && !hasSession && !sock.authState?.creds?.registered) {
                 void triggerPairingCode(sock, pendingPhoneNumber);
@@ -850,23 +806,32 @@ async function start() {
         }
 
         if (connection === 'close') {
+            retired = true;
             pairingReadySocket = null;
             isPairingCodeRequested = false;
-            await pendingCredentialWrites;
-            if (currentSocket !== sock) return;
             clearTimeout(startingTimer);
             startingTimer = null;
+            clearTimeout(replayTimer);
+            // Retire this socket before draining writes. No late callbacks
+            // may re-open the old connection or alter replacement credentials.
+            currentSocket = null;
+            await Promise.allSettled([pendingCredentialWrites, ...keyWrites]);
+            if (shuttingDown) return;
             clearPresence();
             lastChatJid = null; // don't poke a pre-reconnect chat as 'typing'
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             const shouldReconnect = (statusCode !== DisconnectReason.loggedOut);
             
             sendToParent({ type: 'STATUS', status: 'offline' });
-            let errData = 'none';
-            try { errData = lastDisconnect?.error?.data ? JSON.stringify(lastDisconnect.error.data) : 'none'; } catch {}
-            console.log(`Disconnect: ${lastDisconnect?.error?.message || 'unknown'}, code: ${statusCode}, data: ${errData}`);
-            
-            // Detect rate-limit (405/429) vs other errors
+            console.log('[Connection] Closed, code ' + (statusCode || 'unknown'));
+
+            const retry = delay => {
+                if (shuttingDown) return;
+                activity.retry(statusCode, delay);
+                starting = false;
+                clearTimeout(reconnectTimer);
+                reconnectTimer = setTimeout(launch, delay);
+            };
             const isRateLimited = statusCode === 405 || statusCode === 429;
             currentSocket = null;
             if (isRateLimited) {
@@ -877,8 +842,7 @@ async function start() {
                 sendToParent({ type: 'ERROR', code: statusCode, retryAt: Date.now() + delay,
                     message: 'WhatsApp temporarily rejected the connection. Waiting before retrying.' });
                 console.log(`[Connection] Rejected (${statusCode}); retry scheduled after ${Math.ceil(delay / 1000)}s`);
-                starting = false;
-                reconnectTimer = setTimeout(start, Math.min(delay, 2147483647));
+                retry(Math.min(delay, 2147483647));
                 return;
             }
             
@@ -895,15 +859,13 @@ async function start() {
                 const jitter = 0.75 + Math.random() * 0.5;
                 const delay = Math.round(base * jitter);
                 console.log(`Connection lost. Reconnecting in ${delay/1000}s (attempt ${retryCount}/${MAX_RETRIES})...`);
-                starting = false;
-                reconnectTimer = setTimeout(start, delay);
+                retry(delay);
             } else if (shouldReconnect) {
                 console.log(`Max retries (${MAX_RETRIES}) reached; backing off without deleting credentials.`);
                 if (!hasSession) {
                     // A transient failed link does not justify deleting user data.
                     retryCount = 0;
-                    starting = false;
-                    reconnectTimer = setTimeout(start, 60000);
+                    retry(60000);
                 } else {
                     // Transient server/network close with a VALID session
                     // (428 "in favor of incoming prekey bundle" / 408 from a
@@ -914,8 +876,7 @@ async function start() {
                     // (each refork ~ MAX_RETRIES*~45s). Back off and keep
                     // reconnecting in-process at a throttled interval instead.
                     console.log(`Max retries reached on transient disconnect (${statusCode}) — backing off 30s and continuing.`);
-                    starting = false;
-                    reconnectTimer = setTimeout(start, 30000);
+                    retry(30000);
                 }
             } else {
                 console.log('Logged out. Clearing session for fresh re-link.');
@@ -928,7 +889,7 @@ async function start() {
                     console.error('Failed to clear session:', e.message);
                 }
                 sendToParent({ type: 'LOGGED_OUT' });
-                process.exit(0);
+                void stop(0, true);
             }
         } else if (connection === 'open') {
             await pendingCredentialWrites;
@@ -942,6 +903,7 @@ async function start() {
             pendingPhoneNumber = null;
             isPairingCodeRequested = false;
             rateLimitAttempts = 0;
+            activity.connected();
             sendToParent({ type: 'STATUS', status: 'online' });
             console.log(`[Connection] Online at ${new Date().toISOString()}`);
             // Apply configured presence (none/online/typing/recording)
@@ -949,10 +911,12 @@ async function start() {
 
             // Catch up on active statuses loaded from the recovery cache
             if (userSettings.autostatus !== false && _recoveryCache) {
-                setTimeout(async () => {
+                clearTimeout(replayTimer);
+                replayTimer = setTimeout(async () => {
                     try {
                         const now = Date.now();
-                        for (const s of _recoveryCache.statuses.values()) {
+                        for (const s of _recoveryCache.statusEntries()) {
+                            if (currentSocket !== sock || userSettings.autostatus === false) break;
                             if (s && s.key && s.key.remoteJid === 'status@broadcast') {
                                 const ageMs = now - (s.ts || 0);
                                 if (ageMs <= 24 * 60 * 60 * 1000) {
@@ -992,7 +956,7 @@ async function start() {
                         } catch {}
                     }
                     if (ppUrl) {
-                        console.log(`[Worker] Profile picture URL obtained: ${ppUrl.substring(0, 45)}...`);
+                        if (currentSocket !== sock || shuttingDown) return;
                         sendToParent({ type: 'PP_URL', url: ppUrl });
                     }
                 }
@@ -1003,8 +967,33 @@ async function start() {
     });
 
     currentSocket = sock;
+    // A stalled operation on a retired socket cannot hold a replacement's queue.
+    const chatTails = new Map();
+    let actionTail = Promise.resolve();
+    let commandsPending = 0;
+    sock.ev.on('messages.update', updates => {
+        if (shuttingDown || sock !== currentSocket || !Array.isArray(updates)) return;
+        activity.receiptsUpdated(updates);
+        if (!notificationReceipts.size) return;
+        const status = proto.WebMessageInfo.Status;
+        for (const { key, update } of updates) {
+            if (!key?.fromMe) continue;
+            const pending = notificationReceipts.get(key.id);
+            if (!pending) continue;
+            if (pending.expires <= Date.now() || update?.status === status.ERROR) {
+                notificationReceipts.delete(key.id);
+            } else if ([status.DELIVERY_ACK, status.READ, status.PLAYED].includes(update?.status)) {
+                notificationReceipts.delete(key.id);
+                sendToParent({ type: 'NOTIFICATION_DELIVERED', notificationId: pending.id });
+            }
+        }
+    });
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    sock.ev.on('messages.upsert', async ({ messages, type } = {}) => {
+        if (shuttingDown || currentSocket !== sock || !Array.isArray(messages)) return;
+        // The pre-dispatch passes run outside the per-message error handler.
+        // Ignore incomplete entries without dropping other chats from the batch.
+        messages = messages.filter(m => typeof m?.key?.remoteJid === 'string' && m.key.remoteJid);
         try {
         // A restored session can hold a stale Signal session for a contact
         // (their phone advanced the ratchet while the bot was down). Their
@@ -1017,7 +1006,7 @@ async function start() {
         // `SessionError("No matching sessions found for message")` before
         // the stub is built — so match that string too.
         const healCheck = (m) => {
-            const stubParams = m.messageStubParameters || [];
+            const stubParams = Array.isArray(m.messageStubParameters) ? m.messageStubParameters : [];
             return m.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT
                 && stubParams.some(p => /No matching sessions|Bad MAC/i.test(p));
         };
@@ -1059,25 +1048,34 @@ async function start() {
                 return ts > 0 ? Math.abs(nowSec - ts) : Infinity;
             };
             const statusMsgs = messages.filter(m => m.key?.remoteJid === 'status@broadcast' && ageOf(m) <= 24 * 60 * 60);
+            const recentCommands = [];
             const otherMsgs = messages.filter(m => {
                 if (!m.key || m.key.remoteJid === 'status@broadcast') return false;
-                const text = (() => { const c = unwrapContent(m.message) || {}; return (c.conversation || c.extendedTextMessage?.text || '').trim(); })();
-                if (parseCommand(text, userSettings.commandPrefix)) return m.key.fromMe === true && ageOf(m) <= 120;
+                const { text } = commandContent(unwrapContent(m.message));
+                if (parseCommand(text, userSettings.commandPrefix)) {
+                    if (m.key.fromMe === true && ageOf(m) <= 120) recentCommands.push(m);
+                    return false;
+                }
                 // protocolMessage type 0 (REVOKE) = revocation notice — the anti-delete
                 // payoff of an offline batch.
                 if (m.message?.protocolMessage && (m.message.protocolMessage.type === 0 || m.message.protocolMessage.type === 'REVOKE')) return ageOf(m) <= 6 * 60 * 60;
                 return ageOf(m) <= 15 * 60;
             }).slice(-100);
-            messages = [...statusMsgs, ...otherMsgs];
+            // Preserve history order for quoted media and give fresh owner commands
+            // their own budget so unrelated backfill cannot evict them.
+            const keep = new Set([...statusMsgs, ...otherMsgs, ...recentCommands.slice(-100)]);
+            messages = messages.filter(m => keep.has(m));
             if (messages.length === 0) return;
         }
         // Single 3s head start per batch — the first reply waits, the rest
         // of a burst don't stack extra delays
         let delayDone = false;
+        const batchJobs = new Set();
         for (const m of messages) {
             // One bad message must not abort the whole batch (revokes, statuses
             // and replies in the rest of this batch are all dropped by a throw)
             try {
+            if (shuttingDown || currentSocket !== sock) break;
             if (!m.key || !m.message) continue;
             const rawMessage = m.message;
             // Unwrap ephemeral/view-once/edited envelopes ONCE here (audit M11)
@@ -1168,7 +1166,6 @@ async function start() {
 
             // Track the most recent 1:1 chat as a target for typing/recording presence
             if (!jid.endsWith('@g.us') && jid !== 'status@broadcast' && !m.key.fromMe) {
-                console.log(`[Msg] from ${(m.key.participant || jid).split('@')[0]}${m.key.fromMe ? ' (fromMe)' : ''}: ${(m.message.conversation || m.message.extendedTextMessage?.text || '').slice(0, 40)}`);
                 lastChatJid = jid;
                 // Wait 3s before marking the chat active (typing/recording) so the
                 // owner's phone has time to show the notification first. Single
@@ -1192,18 +1189,14 @@ async function start() {
                     console.log(`[Status] Stanza received from ${(m.key.participant || 'unknown').split('@')[0]} (id: ${m.key.id}${m.key.fromMe ? ', own' : ''})`);
                     // ALWAYS store — .save needs this even when anti-delete-status
                     // is off (only the delete ALERT is gated, in the revoke handler).
-                    _statusMsgStore.set(m.key.id, m);
-                    _recoveryCache.putStatus(m.key.id, m.message, m.key);
-                    if (_statusMsgStore.size > 200) _statusMsgStore.delete(_statusMsgStore.keys().next().value);
+                    _recoveryCache.putStatus(m.key.id, m.message, m.key, m.messageTimestamp);
                 }
             } else if (!m.key.fromMe && !isRevokeMsg && !isReactionMsg) {
                 // Store ALWAYS — .vv needs the original message when the
                 // quoted stub ships without a usable media url. (Anti-delete
                 // recovery reads the same cache; storing unconditionally is
                 // harmless when the feature is off.)
-                _msgStore.set(m.key.id, m);
                 _recoveryCache.putMessage(m.key.id, m.message, m.key);
-                if (_msgStore.size > 100) _msgStore.delete(_msgStore.keys().next().value);
             }
 
             // 1. Anti-Delete (Detect Revoke)
@@ -1232,10 +1225,6 @@ async function start() {
                     if (!_revokedIds.has(targetId)) {
                         _revokedIds.add(targetId);
                         if (_revokedIds.size > 300) _revokedIds.delete(_revokedIds.values().next().value);
-                        // Look through the facades (memory first, durable cache
-                        // second) — after a restart the original message only
-                        // exists in the on-disk cache, and the recovery would
-                        // silently fail.
                         let oldMsg = isStatus ? _statusStoreFacade.get(targetId) : _msgStoreFacade.get(targetId);
                         if (!oldMsg && !isStatus && _statusStoreFacade.has(targetId)) {
                             isStatus = true;
@@ -1262,8 +1251,6 @@ async function start() {
                                 const last = _alertedStatus.get(sig);
                                 if (last && Date.now() - last < STATUS_ALERT_TTL) {
                                     console.log(`[Anti-Delete] Suppressed duplicate status alert (${displayJid.split('@')[0]})`);
-                                    _statusMsgStore.delete(targetId);
-                                    _msgStore.delete(targetId);
                                     continue;
                                 }
                                 _alertedStatus.set(sig, Date.now());
@@ -1312,8 +1299,6 @@ async function start() {
                         }
                     }
                 }
-                if (isStatus) _statusMsgStore.delete(targetId);
-                _msgStore.delete(targetId);
                 continue;
             }
 
@@ -1328,24 +1313,20 @@ async function start() {
                         const metaAL = await sock.groupMetadata(jid).catch(()=>null);
                         const senderAL = m.key.participant;
                         const senderOpJid = await resolveAuthorJid(sock, m.key) || senderAL;
-                        const senderNumAL = (senderOpJid || '').split('@')[0].replace(/\D/g, '');
                         const adminListAL = Array.isArray(userSettings.admins) ? userSettings.admins : [];
-                        const isBotAdminSender = m.key.fromMe || adminListAL.some(n => require('./lib/command-access').samePhone(n, senderOpJid));
-                        if (isBotAdminSender) {
-                            if (isLink) console.log(`[AntiLink] Exempting bot owner/admin ${senderNumAL} from link check`);
-                            continue;
-                        }
-                        const botIds = [sock.user?.id, sock.user?.lid, state.creds?.me?.id].filter(Boolean).map(j=>jidNormalizedUser(j));
-                        const isSenderAdminAL = metaAL?.participants.find(p=> jidNormalizedUser(p.id) === jidNormalizedUser(senderAL) || (isLidUser(senderAL) && p.lid && jidNormalizedUser(p.lid)===jidNormalizedUser(senderAL)) )?.admin;
-                        const isBotAdminAL = metaAL?.participants.find(p=> botIds.includes(jidNormalizedUser(p.id)) || (p.lid && botIds.includes(jidNormalizedUser(p.lid))) )?.admin;
-                        // debug log for dogbyte
-                        if (isLink) console.log(`[AntiLink] check jid=${jid} sender=${senderAL} isSenderAdmin=${!!isSenderAdminAL} isBotAdmin=${!!isBotAdminAL} botIds=${botIds.join(',')}`);
-                        if (!isSenderAdminAL && isBotAdminAL) {
+                        const listed = adminListAL.some(n => samePhone(n, senderOpJid));
+                        const { member, admin } = groupRoster(metaAL, jidNormalizedUser);
+                        const sender = member(senderAL, m.key.participantAlt);
+                        const bot = member(sock.user?.id, sock.user?.lid, state.creds?.me?.id, state.creds?.me?.lid);
+                        if (!listed && sender && !admin(sender) && admin(bot)) {
                             await sock.sendMessage(jid, {delete: m.key});
                             const wKey = `${jid}:${senderAL}`;
-                            const wCount = (antilinkWarns.get(wKey) || 0) + 1;
-                            antilinkWarns.set(wKey, wCount);
-                            setTimeout(()=> antilinkWarns.delete(wKey), 24*60*60*1000).unref?.();
+                            const now = Date.now();
+                            const prior = antilinkWarns.get(wKey);
+                            const row = prior?.expires > now ? prior : { count: 0, expires: now + 86400000 };
+                            const wCount = ++row.count;
+                            antilinkWarns.set(wKey, row);
+                            if (antilinkWarns.size > 4096) antilinkWarns.delete(antilinkWarns.keys().next().value);
                             // Mention with the sender's REAL phone jid — a LID
                             // mention renders as raw digits, not the contact name
                             const mentionAL = senderOpJid;
@@ -1355,10 +1336,12 @@ async function start() {
                                 await sock.sendMessage(jid, {text: `@${mentionAL.split('@')[0]} links not allowed`, mentions: [mentionAL]});
                                 console.log(`[AntiLink] Warned ${mentionAL.split('@')[0]} in ${jid} (1st link)`);
                             } else if (wCount >= 3) {
-                                await sock.groupParticipantsUpdate(jid, [senderOpJid], 'remove');
+                                const result = await sock.groupParticipantsUpdate(jid, [sender.id], 'remove');
+                                if (!participantSucceeded(result)) continue;
                                 console.log(`[AntiLink] Removed ${senderOpJid.split('@')[0]} in ${jid} (3rd link)`);
                                 antilinkWarns.delete(wKey);
                             }
+                            continue;
                         }
                     } catch(e){ console.error('[AntiLink] error', e.message) }
                 }
@@ -1373,8 +1356,8 @@ async function start() {
                 await markStatusAsViewed(sock, m);
             }
 
-            // 3. Auto React Status — EVERY delivery gets a reaction, even duplicates
-            if (jid === 'status@broadcast' && require('./lib/status-post')(m.message) && !m.key.fromMe && userSettings.statusReact !== false) {
+            // Reactions require a read receipt. Respect the auto-view opt-out.
+            if (jid === 'status@broadcast' && require('./lib/status-post')(m.message) && !m.key.fromMe && userSettings.autostatus !== false && userSettings.statusReact !== false) {
                 const statusId = m.key.id;
                 const selfJid = sock.authState?.creds?.me?.id ? jidNormalizedUser(sock.authState.creds.me.id) : (sock.user?.id ? jidNormalizedUser(sock.user.id) : null);
                 const selfLid = sock.authState?.creds?.me?.lid ? jidNormalizedUser(sock.authState.creds.me.lid) : (sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null);
@@ -1389,7 +1372,7 @@ async function start() {
                 } else if (typeof userSettings.reactEmojis === 'string') {
                     emojis = userSettings.reactEmojis.split(/[\s,]+/).filter(Boolean);
                 }
-                if (!emojis.length) emojis = ['❤️', '🖤', '💚', '🤍', '💙', '🩷', '🩵'];
+                if (!emojis.length) emojis = DEFAULT_REACTIONS;
                 const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)];
 
                 try { 
@@ -1463,148 +1446,141 @@ async function start() {
             // admins. Ported from the GitHub version; runs after the group
             // admin block above so group tools keep priority in groups.
             {
-                const cmdText = (m.message?.conversation || m.message?.extendedTextMessage?.text || '').trim();
-                if (parseCommand(cmdText, userSettings.commandPrefix)) {
+                const { text: cmdText, context } = commandContent(m.message);
+                const parsed = parseCommand(cmdText, userSettings.commandPrefix);
+                if (parsed || hasCommandPrefix(cmdText, userSettings.commandPrefix)) {
+                    const entry = resolveCommand(parsed, context, userSettings.commandPrefix);
+                    if (!entry) continue;
                     if (!acceptCommand(m.key)) continue;
-                    console.log(`[Cmd] ${m.key.fromMe ? 'owner' : 'remote'} ${cmdText.split(/\s+/)[0]} in ${jid}`);
-                    if (commandsPending >= 8) continue;
+                    activity.received();
+                    if (commandsPending >= 8 && batchJobs.size) await Promise.race(batchJobs);
+                    if (commandsPending >= 8) {
+                        activity.failed();
+                        if (m.key.fromMe) await sock.sendMessage(jid, commandContentStyle({ text: 'Please try again shortly.' }, 'Queue busy', '⏳'), { quoted: m });
+                        continue;
+                    }
                     commandsPending++;
-                    const job = commandTail.then(() => currentSocket === sock && !shuttingDown ? handleOwnerCommand(sock, cmdText, m, jid) : undefined);
-                    commandTail = job.catch(() => {});
-                    try { await job; } finally { commandsPending--; }
+                    const independent = entry.independent;
+                    const previous = chatTails.get(jid);
+                    const ready = independent ? Promise.resolve(previous) : Promise.all([previous, actionTail]);
+                    const job = ready.then(() => {
+                        if (currentSocket !== sock || shuttingDown) return activity.failed();
+                        return activity.run(sock, Baileys, (tracked, fail) =>
+                            handleOwnerCommand(tracked, cmdText, m, jid, fail));
+                    });
+                    const tail = job.catch(err => console.error('[Command] Handler failed:', err.name)).finally(() => {
+                        commandsPending--;
+                        batchJobs.delete(tail);
+                        if (chatTails.get(jid) === tail) chatTails.delete(jid);
+                    });
+                    chatTails.set(jid, tail);
+                    batchJobs.add(tail);
+                    if (!independent) {
+                        actionTail = tail;
+                        // Apply setting changes before interpreting later items in this batch.
+                        await tail;
+                    }
                     continue;
                 }
             }
 
             // 5. Auto-Reply (master switch) — ChatAI toggle gates the AI replies below
-            if (!m.key.fromMe && userSettings.autoreply === true) {
-                const msgText = m.message.conversation || 
-                              m.message.extendedTextMessage?.text || 
-                              m.message.imageMessage?.caption || 
-                              m.message.videoMessage?.caption || 
-                              m.message.documentMessage?.caption || "";
+            if (type === 'notify' && m.key.fromMe === false && userSettings.autoreply === true &&
+                /@(s\.whatsapp\.net|lid|c\.us|g\.us)$/.test(jid) && getGroqStatus().configured) {
+                const { text: msgText, context } = commandContent(m.message);
+                const isGroup = jid.endsWith('@g.us');
+                if (m.message.imageMessage && !ordinaryMedia(rawMessage, 'imageMessage')) continue;
+                const audio = m.message.audioMessage;
+                const voice = !msgText && !isGroup && userSettings.voiceNotes === true &&
+                    audio?.ptt === true && ordinaryMedia(rawMessage, 'audioMessage') && (audio.url || audio.directPath);
+                const image = !isGroup && userSettings.imageAI === true && ordinaryMedia(rawMessage, 'imageMessage');
+                if (!msgText && !voice && !image) continue;
 
-                // Voice notes: no text → transcribe, then let the AI reply.
-                // Allow/block gates FIRST (managed via .allow / .block dot
-                // commands). Block always wins; empty allow = reply to everyone.
-                // Gating before the voice block saves a download+transcription
-                // for senders who would be skipped anyway.
-                const gateNum = (n) => String(n || '').replace(/\D/g, '').replace(/^00233/, '').replace(/^233/, '').replace(/^0/, '');
-                // Resolve LID jids to the real phone number BEFORE list matching —
-                // allow/block hold phone numbers, and on LID accounts the DM jid /
-                // group participant is a @lid whose digits match nothing.
-                const rawSender = (jid.endsWith('@g.us') || jid === 'status@broadcast') ? (m.key?.participant || '') : (m.key?.remoteJid || jid);
-                const resolvedSender = await resolveAuthorJid(sock, m.key) || rawSender;
-                const senderNum = String(resolvedSender).split('@')[0];
-                const allowList = Array.isArray(userSettings.allow) ? userSettings.allow : [];
-                const blockList = Array.isArray(userSettings.block) ? userSettings.block : [];
-                const gateAllowed = !blockList.some(n => gateNum(n) && gateNum(n) === gateNum(senderNum)) &&
-                    !(allowList.length > 0 && !allowList.some(n => gateNum(n) === gateNum(senderNum)));
+                const participant = isGroup ? (m.key.participant || m.participant || m.key.participantAlt) : undefined;
+                if (isGroup && (!participant || !userSettings.groupChatAI)) continue;
+                const prompt = isGroup ? groupPrompt(msgText, context, state.creds?.me, sock.user, jidNormalizedUser) : msgText;
+                if (isGroup && hasCommandPrefix(prompt, userSettings.commandPrefix)) continue;
+                if (!prompt && !voice && !image) continue;
+                const aiCooldownKey = ai.historyKey(jid, participant);
+                const intent = chatIntent(prompt);
+                if (intent !== 'reply') {
+                    const pendingReply = aiRepliesInFlight.get(aiCooldownKey);
+                    if (intent === 'end' && acceptAI(m.key) && pendingReply) pendingReply.cancelled = true;
+                    continue;
+                }
+                const request = { cancelled:false };
+                const resolvedSender = await resolveAuthorJid(sock, participant ? { ...m.key, participant } : m.key);
+                const eligible = () => !request.cancelled && currentSocket === sock && !shuttingDown &&
+                    userSettings.autoreply === true && (!voice || userSettings.voiceNotes === true) &&
+                    (!image || userSettings.imageAI === true) && (!isGroup || userSettings.groupChatAI === true) && canAutoReply(resolvedSender, userSettings);
+                if (!eligible()) continue;
+                if (!acceptAI(m.key)) continue;
 
-                // Only real voice notes (ptt), only DMs. Media download retries:
-                // WhatsApp frequently serves the media URL before it's usable.
-                let voiceText = "";
-                if (userSettings.voiceNotes !== false && gateAllowed && !msgText.trim() && !jid.endsWith('@g.us') && m.message.audioMessage?.ptt === true && (m.message.audioMessage?.url || m.message.audioMessage?.directPath)) {
-                    try {
+                // Reserve the slot before downloading a voice note. Concurrent
+                // upserts share the same per-sender and per-worker limits.
+                const nowTs = Date.now();
+                const lastTs = aiReplyCooldown.get(aiCooldownKey) || 0;
+                if (aiRepliesInFlight.has(aiCooldownKey) ||
+                    aiRepliesInFlight.size >= MAX_AI_IN_FLIGHT) continue;
+                aiReplyCooldown.set(aiCooldownKey, nowTs);
+                aiRepliesInFlight.set(aiCooldownKey, request);
+                try {
+                    let chatInput = prompt;
+                    if (voice) {
                         if (!require('./lib/notification-presence')(userSettings.presence)) {
                             await sock.sendPresenceUpdate('recording', jid).catch(() => {});
                         }
-                        const { downloadContentFromMessage } = await loadBaileys();
-                        let buf = null;
-                        for (let attempt = 1; attempt <= 3 && !buf; attempt++) {
-                            try {
-                                const stream = await downloadContentFromMessage(m.message.audioMessage, 'audio');
-                                const chunks = [];
-                                for await (const ch of stream) chunks.push(ch);
-                                const b = Buffer.concat(chunks);
-                                if (b.length) buf = b;
-                            } catch (e) {
-                                if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 1500));
-                                else console.error('[AutoReply] Voice download failed after 3 attempts:', e.message);
-                            }
-                        }
-                        if (buf) {
-                            voiceText = await transcribeVoice(buf, m.message.audioMessage.mimetype || 'audio/ogg');
-                            console.log(`[AutoReply] Voice from ${(m.key.participant || jid).split('@')[0]}: "${voiceText.slice(0, 80)}"`);
-                        }
-                    } catch (e) {
-                        console.error('[AutoReply] Voice transcribe error:', e.message);
+                        const library = await loadBaileys();
+                        if (!eligible()) continue;
+                        chatInput = await transcribeNote(sock, library, m,
+                            blob => eligible() ? transcribeVoice(blob) : '');
+                        if (!chatInput || chatIntent(chatInput) !== 'reply' || !eligible()) continue;
                     }
-                }
-                const chatInput = (msgText.trim() || voiceText);
+                    const waitMs = Math.max(delayDone ? 0 : 3000, AI_REPLY_COOLDOWN_MS - (Date.now() - lastTs));
+                    if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+                    delayDone = true;
+                    if (!eligible()) continue;
+                    // Presence pokes are cosmetic — a failure here must not
+                    // abort the whole AI reply
+                    if (!require('./lib/notification-presence')(userSettings.presence)) {
+                        try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
+                    }
 
-                if (!gateAllowed) continue;
-
-                if (chatInput) {
-                    const isGroup = jid.endsWith('@g.us');
-                    // The bot's identity: real phone jid (sock.user.id is the LID
-                    // on these accounts — mentions of the real number would never
-                    // match and group auto-reply would stay silent)
-                    const botId = jidNormalizedUser(state.creds?.me?.id || sock.user?.id || '');
-                    const botNumber = botId.split('@')[0];
-                    const botLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null;
-                    const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid || [];
-                    const botMentioned = mentioned.some(j => {
-                        const n = jidNormalizedUser(j);
-                        return n === botId || (botLid && n === botLid) || n.split('@')[0] === botNumber;
+                    if (!eligible()) continue;
+                    const picture = image ? await imageData(sock, Baileys, m) : null;
+                    if (!eligible()) continue;
+                    const reply = await askGroq(jid, chatInput || 'Describe this picture briefly.', undefined, {
+                        image: picture,
+                        ownerName: ownerName(state.creds?.me?.name, sock.user?.name),
+                        instructions: userSettings.botInstructions || userSettings.persona,
+                        participant, eligible
                     });
-                    const numberInText = botNumber && new RegExp('(?:^|\\s|@)' + botNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:$|\\s)').test(msgText);
-                    const isMentioned = botMentioned || numberInText;
-
-                    // Skip group messages unless group AI is enabled AND bot is mentioned
-                    if (isGroup && (!userSettings.groupChatAI || !isMentioned)) continue;
-
-                    // Basic AI reply cooldown to reduce spam/loops
-                    const aiCooldownKey = isGroup ? `${jid}:${m.key.participant || senderNum || ''}` : jid;
-                    const nowTs = Date.now();
-                    const lastTs = aiReplyCooldown.get(aiCooldownKey) || 0;
-                    if (nowTs - lastTs < AI_REPLY_COOLDOWN_MS || aiRepliesInFlight.has(aiCooldownKey) || aiRepliesInFlight.size >= MAX_AI_IN_FLIGHT) continue;
-                    aiReplyCooldown.set(aiCooldownKey, nowTs);
-                    aiRepliesInFlight.add(aiCooldownKey);
-
-                    // 3s head start so the owner's phone notification can show
-                    // before the bot reads the chat and replies
-                    if (!delayDone) {
-                        await new Promise(r => setTimeout(r, 3000));
-                        delayDone = true;
+                    if (reply && eligible()) {
+                        let replyOpts = { text: reply };
+                        if (voice && userSettings.voiceReplies === true) {
+                            try {
+                                const audio = await ai.speakReply(reply);
+                                if (audio && userSettings.voiceReplies === true) {
+                                    replyOpts = { audio, mimetype:'audio/ogg; codecs=opus', ptt:true };
+                                }
+                            } catch { console.warn('[AutoReply] Voice unavailable. Using text.'); }
+                            if (!eligible()) continue;
+                        }
+                        if (isGroup) {
+                            // @mention with the real number — a LID participant
+                            // in the mention list silently fails to tag anyone
+                            replyOpts.mentions = [resolvedSender || participant];
+                        }
+                        await sock.sendMessage(jid, replyOpts, { quoted: m });
+                        aiReplyCooldown.set(aiCooldownKey, Date.now());
+                        console.log('[AutoReply] Reply submitted');
                     }
-
-                    let groqTimeout = null;
-                    try {
-                        // Presence pokes are cosmetic — a failure here must not
-                        // abort the whole AI reply
-                        if (!require('./lib/notification-presence')(userSettings.presence)) {
-                            try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
-                        }
-
-                        const reply = await Promise.race([
-                            askGroq(jid, chatInput, m.pushName, {
-                                botName: (userSettings.botName || '').trim() || sock.user?.name || 'Alex',
-                                instructions: userSettings.botInstructions,
-                                participant: m.key.participant
-                            }),
-                            new Promise((_, reject) => {
-                                groqTimeout = setTimeout(() => reject(new Error('Groq timeout')), 30000);
-                            })
-                        ]);
-                        if (reply && currentSocket === sock) {
-                            const replyOpts = { text: reply };
-                            if (isGroup) {
-                                // @mention with the real number — a LID participant
-                                // in the mention list silently fails to tag anyone
-                                const senderPn = await resolveAuthorJid(sock, m.key);
-                                replyOpts.mentions = [senderPn || m.key.participant || jid];
-                            }
-                            await sock.sendMessage(jid, replyOpts, { quoted: m });
-                            aiReplyCooldown.set(aiCooldownKey, Date.now());
-                            console.log(`[AutoReply] Replied to ${m.pushName || jid} in ${isGroup ? 'Group' : 'Private'}`);
-                        }
-                    } catch (err) {
-                        console.error('[AutoReply] Error:', err.message);
-                    } finally {
-                        aiRepliesInFlight.delete(aiCooldownKey);
-                        if (groqTimeout) clearTimeout(groqTimeout);
-                        try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
+                } catch (err) {
+                    console.error('[AutoReply] Error:', err.message);
+                } finally {
+                    aiRepliesInFlight.delete(aiCooldownKey);
+                    if (currentSocket === sock && !require('./lib/notification-presence')(userSettings.presence)) {
+                        try { await sock.sendPresenceUpdate('paused', jid); } catch {}
                     }
                 }
             }
@@ -1612,6 +1588,7 @@ async function start() {
                 console.error('[Msg] Error:', err.message);
             }
         }
+        await Promise.all(batchJobs);
         } catch (err) {
             console.error('[Upsert] Unhandled error:', err.message);
         }
@@ -1620,10 +1597,10 @@ async function start() {
     sock.ev.on('messaging-history.set', async ({ messages: histMsgs }) => {
         if (!Array.isArray(histMsgs) || userSettings.autostatus === false) return;
         for (const m of histMsgs) {
-            if (m.key?.remoteJid === 'status@broadcast') {
+            if (currentSocket !== sock || userSettings.autostatus === false) break;
+            if (m.key?.remoteJid === 'status@broadcast' && require('./lib/status-post')(m.message)) {
                 try {
-                    _statusMsgStore.set(m.key.id, m);
-                    _recoveryCache.putStatus(m.key.id, m.message, m.key);
+                    _recoveryCache.putStatus(m.key.id, m.message, m.key, m.messageTimestamp);
                     await markStatusAsViewed(sock, m);
                 } catch (e) {}
             }
@@ -1635,13 +1612,12 @@ async function start() {
         for (const call of calls) {
             if (call.status !== 'offer' || call.fromMe || call.offline) continue;
             try {
-                const caller = call.callerPn || call.callerJid?.split('@')[0] || call.from?.split('@')[0] || 'Unknown';
-                const callerNum = String(caller).replace(/\D/g, '');
+                const source = call.callerJid || call.from;
+                const caller = call.callerPn || (source?.endsWith('@lid')
+                    ? await resolveAuthorJid(sock, { remoteJid: source }) : source);
+                if (currentSocket !== sock || shuttingDown || userSettings.anticall !== true) return;
                 const adminList = Array.isArray(userSettings.admins) ? userSettings.admins : [];
-                const isWhitelisted = adminList.some(n => {
-                    const clean = String(n || '').replace(/\D/g, '');
-                    return clean && (clean === callerNum || (clean.length >= 6 && callerNum.endsWith(clean)));
-                });
+                const isWhitelisted = adminList.some(n => samePhone(n, caller));
                 if (isWhitelisted) {
                     console.log(`[AntiCall] Allowing call from whitelisted admin ${caller}`);
                     continue;
@@ -1655,64 +1631,91 @@ async function start() {
     });
 }
 
-process.on('disconnect', () => {
-    // Exit cleanly (code 0) — a parent disconnect is NOT a crash. Exiting non-zero
-    // would trip the manager's crash-loop counter and risk a session wipe after
-    // rapid pm2 restarts.
-    console.error('[Worker] Parent disconnected, exiting.');
-    void shutdownWorker();
-});
-
-process.on('unhandledRejection', (reason) => {
-    console.error('[Worker] Unhandled Rejection:', reason);
-});
-process.on('uncaughtException', (err) => {
-    console.error('[Worker] Uncaught Exception:', err);
-    // Tell the manager this is a CODE crash, not a session problem — the
-    // manager must never wipe a linked session because of a bug.
-    try { process.send({ type: 'CRASH', kind: 'code', message: err && err.message ? err.message : String(err) }); } catch {}
-    // Exit so the manager's crash tracking + restart logic takes over —
-    // a half-dead worker that keeps "running" is worse than a clean crash.
-    process.exit(1);
-});
-
-async function shutdownWorker() {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    clearPresence();
-    // Persist the recovery cache before exiting so a restart does not lose
-    // the media metadata `.vv` / anti-delete depend on.
-    try { _recoveryCache.flush(); } catch (e) { console.error('[RecoveryCache] flush failed:', e.message); }
-    if (currentSocket) {
-        // Close the connection WITHOUT logging out — the session stays valid
-        // so the next start reconnects without needing a new QR scan.
-        try { currentSocket.ev?.removeAllListeners(); } catch {}
-        try { currentSocket.ws?.close(); } catch {}
-    }
-    let timeout;
-    try { await Promise.race([pendingCredentialWrites, new Promise(resolve => { timeout = setTimeout(resolve, 5000); })]); }
-    finally { clearTimeout(timeout); }
-    process.exit(0);
-}
-process.on('SIGTERM', () => {
-    console.log('Stopping worker...');
-    shutdownWorker();
-});
-process.on('SIGINT', () => {
-    shutdownWorker();
-});
-
-// AV_NO_AUTOSTART=1 loads the module without connecting — used by the boot
-// smoke test to catch module-evaluation errors (e.g. a temporal-dead-zone
-// ReferenceError) without touching WhatsApp.
-if (process.env.AV_NO_AUTOSTART !== '1') {
+function launch() {
     start().catch(err => {
-        console.error('Worker startup failed:', err.message);
-        // A startup failure is a CODE problem, not a session problem. The
-        // manager must not wipe the linked session because of it.
-        try { process.send({ type: 'CRASH', kind: 'startup', message: err.message }); } catch {}
-        process.exit(1);
+        if (shuttingDown) return;
+        sendToParent({ type: 'CRASH', kind: 'startup', message: err.message });
+        void stop(1);
     });
 }
 
+let stopping;
+function stop(code = 0, discard = false) {
+    if (!stopping) stopping = shutdown(discard).then(() => exit(code), () => exit(1));
+    return stopping;
+}
+
+async function shutdown(discard) {
+    shuttingDown = true;
+    clearTimeout(startingTimer);
+    clearTimeout(reconnectTimer);
+    clearTimeout(replayTimer);
+    clearInterval(cleanupTimer);
+    clearInterval(cachePurgeTimer);
+    clearPresence();
+    activity.close();
+    ai.close();
+    for (const request of settingsRequests.values()) {
+        clearTimeout(request.timer);
+        request.resolve(false);
+    }
+    settingsRequests.clear();
+    _recoveryCache.close({ discard });
+    const sock = currentSocket;
+    currentSocket = pairingReadySocket = null;
+    try { sock?.ev?.removeAllListeners(); } catch {}
+    try {
+        if (sock?.end) await sock.end(undefined);
+        else await sock?.ws?.close();
+    } catch { /* The socket may have closed during shutdown. */ }
+    connectAgent.destroy?.();
+    await Promise.allSettled([pendingCredentialWrites, ...keyWrites]);
+}
+
+if (process.env.AV_NO_AUTOSTART !== '1') launch();
+return { receive, stop };
+}
+
+module.exports = createAccount;
+function runWorker(loadLibrary) {
+    if (process.env.AV_MANAGED_WORKER !== '1' || !process.send) return bootWorker(loadLibrary);
+    const timeout = setTimeout(() => process.exit(1), 10000);
+    process.once('message', msg => {
+        clearTimeout(timeout);
+        if (msg?.type !== 'INIT' || !msg.settings || typeof msg.settings !== 'object') process.exit(1);
+        bootWorker(loadLibrary, msg.settings);
+    });
+}
+
+function bootWorker(loadLibrary, initialSettings) {
+    require('./lib/session-log-guard')(globalThis.console);
+    const send = (msg, cb) => {
+        if (process.connected) process.send(msg, cb || (() => {}));
+        else cb?.(new Error('Manager disconnected'));
+    };
+    const account = createAccount({
+        userId: process.argv[2], phone: process.argv[3], loadLibrary, initialSettings,
+        send, exit: code => process.exit(code)
+    });
+    process.on('message', account.receive);
+    for (const event of ['SIGINT', 'SIGTERM', 'disconnect']) process.on(event, () => account.stop());
+
+    let lastCpu = process.cpuUsage();
+    let lastAt = process.hrtime.bigint();
+    function publishMetrics() {
+        const now = process.hrtime.bigint();
+        const cpu = process.cpuUsage();
+        const elapsed = Number(now - lastAt) / 1000;
+        const used = cpu.user - lastCpu.user + cpu.system - lastCpu.system;
+        lastAt = now;
+        lastCpu = cpu;
+        const mem = process.memoryUsage();
+        send({ type: 'METRICS', rss: mem.rss / 1048576, heapUsed: mem.heapUsed / 1048576,
+            cpuPercent: elapsed > 0 ? used * 100 / elapsed : 0 });
+    }
+    setInterval(publishMetrics, 30000).unref();
+    publishMetrics();
+}
+
+module.exports.runWorker = runWorker;
+if (require.main === module) runWorker();

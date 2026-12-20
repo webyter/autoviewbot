@@ -54,6 +54,17 @@ test('automatic AI presence is suppressed in notification-safe modes', () => {
     for (const mode of ['auto', 'none', 'off', undefined]) assert.strictEqual(safe(mode), true);
     for (const mode of ['online', 'available', 'typing', 'recording']) assert.strictEqual(safe(mode), false);
 });
+test('diagnostic warnings and receipts omit private WhatsApp payloads', () => {
+    const lines = [];
+    const logger = require('../lib/presence-diagnostics')({ write: line => lines.push(line) });
+    logger.write('invalid JSON');
+    logger.write(JSON.stringify({ level: 10, msg: 'xml send', xml: '<receipt id="private-id" to="private-contact" type="read"/>' }));
+    logger.write(JSON.stringify({ level: 50, msg: 'failed to decrypt private-message', node: 'private-node', key: 'private-key' }));
+    assert.strictEqual(lines.length, 2);
+    assert.strictEqual(JSON.parse(lines[0]).type, 'read');
+    assert.strictEqual(JSON.parse(lines[1]).category, 'decryption');
+    assert.ok(!lines.join('').includes('private'));
+});
 test('closing the connection clears the unavailable heartbeat', () => {
     context.userSettings.presence = 'auto'; context.applyPresence(sock);
     context.clearPresence(); assert.strictEqual(timers.size, 0);

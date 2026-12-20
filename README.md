@@ -52,16 +52,64 @@ See [`.env.example`](.env.example) for all available options.
 
 ---
 
+## Dashboard accounts
+
+Open **Account** to edit your workspace display name, check your role and access dates, or change your password. Changing the password invalidates other web logins and keeps the current browser signed in. Your workspace display name is independent of your WhatsApp profile and ChatAI persona.
+
+**Stop bot** preserves the link. **Restart worker** uses the saved credentials. **Unlink WhatsApp** removes local credentials and cached recovery data after confirmation. When the worker is online it also requests device logout. Check **Linked devices** on your phone to confirm removal, especially if the worker was offline.
+
+Under **Signed-in browsers**, review sign-in times and network addresses. Sign out one browser or all other browsers without interrupting WhatsApp. A saved link requires a WhatsApp device identity and keys. Only an online connection confirms WhatsApp still accepts that link.
+
+Under **Accounts and bots**, filter members by subscription status or suspension. **Suspend account** stops the worker and invalidates browser sessions while keeping settings and the saved link. **Restore access** allows a fresh login. Start the worker separately. Subscription time continues during suspension.
+
+Expand **Account features** to see current settings. Check the features a member may use and choose **Save permissions**. Removing permission switches the feature off and prevents reactivation through the dashboard or WhatsApp commands. Restoring permission leaves it off until the member enables it.
+
+Members see a dashboard reminder during the last 7 days, 3 days and 24 hours of their subscription. Dismissing a reminder hides it for that stage. Renewing recalculates the schedule. These reminders do not send WhatsApp messages.
+
 ## Common WhatsApp Commands
 
-Send `.menu` in any WhatsApp chat to view all available commands:
+Both `.ping` and `. ping` work in direct chats and groups. Spacing works with other commands and custom prefixes too. Unknown commands and invalid arguments are ignored silently. Send `.menu` to see commands with their aliases and usage, one entry per line. Send `.help` to learn what each command does, or `.help roll` for a specific example. Aliases and spaced prefixes also work, including `.help vn` and `.help . ping`. Either works in a message or media caption. Command replies use framed headings, including errors and usage hints. ChatAI writes conversational text without the command frame. Native polls and forwarded messages keep their original format. The owner can change the prefix with `.prefix !`. Commands then accept both `!help` and `.help`.
+
+Choose **Command access** on the dashboard or send a mode command from the linked phone. The mode controls who can run commands in direct chats and groups. You can always run owner commands from your linked account.
+
+| Command | Access |
+| --- | --- |
+| `.mode self` | Only the linked account |
+| `.mode private` | The linked account and listed admins |
+| `.mode public` | Anyone can run public commands. Admin and owner restrictions still apply. |
+
+Existing self-mode accounts with listed admins move to Private when loaded. Select Self to turn off admin access without deleting the list. Only the owner can change access, manage the admin list, change the prefix, save media or leave a group. Group moderation also requires `.groupadmin on` and WhatsApp admin rights for the sender and linked account.
+
+The menu uses the command registry and your configured prefix. General public menus omit moderation commands. Group tools check current membership and roles when called.
+
+Ordinary replies appear in the chat where you sent the command. Settings, persona and number lists are sent privately. In a group, a successful `.vv` can post media to everyone there. Only test with media you have permission to share. WhatsApp may withhold media from linked devices.
+
+To check routing, send `.ping` from the linked phone in a direct chat and a test group. Each should receive one response. Send `.settings` in the group and check that the details arrive privately. A server acknowledgment alone does not confirm delivery to a phone.
 
 - **Automation:** `.autostatus`, `.statusreact`, `.antidelete`, `.antivv`
-- **AI Chat:** `.chatai on/off`, `.persona <text>`
+- **AI Chat:** `.chatai on/off`, `.persona <text>`, `.voicenotes on/off`, `.voicereplies on/off`, `.imageai on/off`
 - **Tools:** `.vv`, `.media`, `.save`, `.poll`
 - **Group Admin:** `.antilink on/off`, `.tagall`, `.mute`, `.kick`
 
 ---
+
+## ChatAI
+
+Set `GROQ_API_KEY` in the server environment or save the key in Administration. Use **Test ChatAI** to send a short sample prompt to Groq with the saved key. The test does not send WhatsApp messages or conversation history.
+
+Enable **Auto-Reply** or send `.chatai on` from your linked phone. Test with an incoming message from another account. In groups, enable `.groupai on` and mention the linked account. Incoming messages and enabled voice notes are processed using Groq. Historical messages do not trigger AI replies.
+
+ChatAI skips standalone one- and two-letter replies except `hi`. Acknowledgements such as `ok`, `okay` and `kk` also stop a pending reply for that speaker. Punctuation and capitalization do not matter. Longer messages such as “Okay, what time?” still get through.
+
+Set an explicit name with `.persona Name: Ama. Keep replies friendly and short.` or enter the same instruction in **AI Persona**. Common name questions use that name locally, then the linked WhatsApp profile name. Without either, ChatAI asks what to be called. Display names of contacts and phone numbers are excluded. Changing the tone preset keeps a leading `Name:` field. Reset removes the persona.
+
+Two optional direct-chat settings are off by default. **Photo Analysis** sends ordinary JPEG and PNG photos up to 3 MiB to Groq. View-once photos are excluded. **Voice Replies** requires **Voice Notes** and sends replies up to 200 characters to Groq for speech synthesis. Longer replies and speech failures fall back to text. These requests may incur provider charges. The dashboard saves these preferences in `users.json`.
+
+## Frontend tests
+
+Run `npm run test:frontend` with Google Chrome installed. You can set `CHROME_PATH` to a different Chromium executable. To use a matching Playwright browser installation, set `FRONTEND_BROWSER=firefox` or `FRONTEND_BROWSER=webkit`. Use `FRONTEND_BROWSER_PATH` for a custom browser executable.
+
+The tests use local pairing fixtures and an isolated dashboard server with temporary accounts. They never pair a WhatsApp account or call Groq.
 
 ## Documentation
 

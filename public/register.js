@@ -31,9 +31,15 @@ initRegisterContactAdmin();
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (submit.disabled) return;
   errorMessage.hidden = true;
   const password = document.getElementById('register-password').value;
   const confirmation = document.getElementById('confirm-password').value;
+  if (new TextEncoder().encode(password).length > 72) {
+    errorMessage.textContent = 'Password is too long. Use at most 72 UTF-8 bytes.';
+    errorMessage.hidden = false;
+    return;
+  }
   if (password !== confirmation) {
     errorMessage.textContent = 'Passwords do not match.';
     errorMessage.hidden = false;

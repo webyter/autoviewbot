@@ -35,8 +35,12 @@ function fixture() {
     await assert.rejects(f.api('/api/settings',{method:'PATCH',body:'{}'}), e=>e.status === 401);
     assert.equal(f.requests.at(-1).url,'/api/csrf','do not replay writes in another session');
     assert.equal(f.requests.filter(r=>r.url === '/api/settings').length,5);
+    // A later click or queued autosave still belongs to the original page.
+    await assert.rejects(f.api('/api/settings',{method:'PATCH',body:'{}'}), e=>e.status === 401);
+    assert.equal(f.requests.filter(r=>r.url === '/api/settings').length,5);
+    f.reset();
     await f.api('/api/logout',{method:'POST',body:'{}'});
     await f.api('/api/login',{method:'POST',body:'{}'});
-    assert.equal(f.requests.filter(r=>r.url === '/api/csrf').length,4);
+    assert.equal(f.requests.filter(r=>r.url === '/api/csrf').length,6);
     console.log('CSRF client checks passed');
 })().catch(err=>{console.error(err);process.exitCode=1;});

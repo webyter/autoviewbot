@@ -3,7 +3,7 @@ FROM node:22-slim
 
 # procps for basic diagnostics, tini for correct PID-1 signal handling
 # (the manager must receive SIGTERM so it can stop its workers cleanly).
-RUN apt-get update && apt-get install -y --no-install-recommends procps tini \
+RUN apt-get update && apt-get install -y --no-install-recommends procps tini ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

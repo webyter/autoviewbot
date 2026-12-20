@@ -16,13 +16,10 @@ umask 077
 APP_DIR="${APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 DEST="${1:-$APP_DIR/backups}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-OUT="$DEST/autoviewer-$STAMP.tar.gz"
-
-mkdir -p "$DEST"
-chmod 700 "$DEST"
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+partial=''
+trap 'rm -rf "$tmp"; if [[ -n "$partial" ]]; then rm -f -- "$partial"; fi' EXIT
 
 # Load the same configuration files as the app, without printing secrets.
 SESSION_SOURCE="$(node - "$APP_DIR" <<'NODE'
@@ -39,18 +36,26 @@ if [ ! -d "$SESSION_SOURCE" ]; then
   echo "Session directory does not exist: $SESSION_SOURCE" >&2
   exit 1
 fi
-DEST_REAL="$(cd "$DEST" && pwd -P)"
+# Resolve symlinks before creating anything inside a rejected destination.
+DEST_REAL="$(realpath -m -- "$DEST")"
 case "$DEST_REAL/" in
   "$SESSION_SOURCE/"*) echo "Backup destination must be outside the session directory." >&2; exit 1 ;;
 esac
+# umask protects newly created directories. Existing destinations may be shared.
+mkdir -p -- "$DEST_REAL"
 # Copy the entire session tree: sender keys, pre-keys, administrator settings,
 # login sessions, and future key types must survive a backup/restore too.
 cp -a "$SESSION_SOURCE" "$tmp/session"
 # A restored installation must acquire its own live-process lock.
-rm -f "$tmp/session/autoviewer.lock"
+rm -f "$tmp/session/autoviewer.lock" "$tmp/session/autoviewer.lock.guard"
 
-tar -czf "$OUT" -C "$tmp" .
-chmod 600 "$OUT"
+# Publish completed archives only. A second backup in the same second must
+# never overwrite a previous archive or leave a partial file under its name.
+partial="$(mktemp "$DEST_REAL/.autoviewer-$STAMP.XXXXXXXX")"
+OUT="$DEST_REAL/autoviewer-$STAMP-${partial##*.}.tar.gz"
+tar -czf "$partial" -C "$tmp" .
+mv -- "$partial" "$OUT"
+partial=''
 
 echo "Backup written: $OUT"
 echo "Size: $(du -h "$OUT" | cut -f1)"

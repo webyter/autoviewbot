@@ -10,11 +10,10 @@ process.umask(0o077);
 const express = require('express');
 const session = require('express-session');
 const bcrypt = require('bcrypt');
-const https = require('https');
 const crypto = require('crypto');
+const { violatesPolicy, expiryReminder } = require('./lib/account-policy');
 const fs = require('fs');
 const path = require('path');
-const { fork } = require('child_process');
 const QRCode = require('qrcode');
 const rateLimit = require('express-rate-limit');
 process.env.DOTENV_QUIET = 'true';
@@ -22,7 +21,7 @@ require('dotenv/config');
 const config = require('./config.js');
 const { trustProxy, secureCookiesEnabled, isRenderWeb } = require('./lib/proxy-config');
 const { acquireInstanceLock } = require('./lib/instance-lock');
-const { stopWorker } = require('./lib/worker-lifecycle');
+const { stopWorker, forkWorker, restartPlan } = require('./lib/worker-lifecycle');
 const lockPath = path.join(process.env.SESSION_DIR || path.join(__dirname, 'session'), 'autoviewer.lock');
 let releaseInstanceLock;
 try { releaseInstanceLock = acquireInstanceLock(lockPath); }
@@ -31,6 +30,8 @@ process.on('exit', releaseInstanceLock);
 const { SESSION_BASE, loadDB, readDB, saveDB, dbTransaction, runExclusive, inviteRequired, adminUsernameList } = require('./lib/db');
 const { loadInvites, saveInvites, findLiveInvite, hasActiveInvites, inviteStatus, inviteTransaction } = require('./lib/invites');
 const { testGroq, getGroqStatus } = require('./lib/groqAI');
+const { parseEmojis } = require('./lib/command-parser');
+const { sessionStatus, freshPairing, freshQr, rentalExpired } = require('./lib/pairing-state');
 const { startKeepAlive } = require('./lib/keepalive');
 const { AuditLog } = require('./lib/audit');
 const backup = require('./lib/backup');
@@ -52,14 +53,12 @@ app.use((req, res, next) => {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    // The dashboard renders only its own inline <style>/<script>; everything
-    // else (icons, QR data URLs) is same-origin. A strict CSP keeps injected
-    // markup from executing.
+    // All page scripts and styles are served as same-origin assets.
     res.setHeader('Content-Security-Policy', [
         "default-src 'self'",
         "img-src 'self' data: blob: https://*.whatsapp.net https://*.fbcdn.net https://pps.whatsapp.net",
-        "style-src 'self' 'unsafe-inline'",
-        "script-src 'self' 'unsafe-inline'",
+        "style-src 'self'",
+        "script-src 'self'",
         "connect-src 'self'",
         "font-src 'self' data:",
         "frame-ancestors 'none'",
@@ -115,26 +114,9 @@ const LEGACY_MAX_INSTANCES_FILE = path.join(__dirname, 'server-config.json');
 // Settings keys a worker may change via dot commands (strict whitelist).
 // Includes both schema dialects: 'chatai'/'antidelete' arrive from the
 // command engine and are mapped in UPDATE_SETTINGS below.
-const WORKER_EDITABLE_KEYS = ['autoreply', 'chatai', 'antideleteMsg', 'antidelete', 'antideleteStatus', 'antiTagStatus', 'autostatus', 'statusReact', 'groupAdmin', 'groupChatAI', 'reactEmojis', 'antilink', 'antivv', 'anticall', 'allow', 'block', 'persona', 'admins', 'mode', 'commandPrefix', 'voiceNotes', 'groupai', 'groupchatai', 'voicenotes', 'vn', 'prefix', 'commandprefix', 'presence', 'ghost'];
+const WORKER_EDITABLE_KEYS = ['autoreply', 'chatai', 'antideleteMsg', 'antidelete', 'antideleteStatus', 'antiTagStatus', 'autostatus', 'statusReact', 'groupAdmin', 'groupChatAI', 'reactEmojis', 'antilink', 'antivv', 'anticall', 'allow', 'block', 'persona', 'admins', 'mode', 'commandPrefix', 'voiceNotes', 'voiceReplies', 'imageAI', 'groupai', 'groupchatai', 'voicenotes', 'vn', 'prefix', 'commandprefix', 'presence', 'ghost'];
 
-// Settings keys pushed TO a worker (manager -> worker SETTINGS messages).
-// A strict whitelist, not the raw row: the user record also holds the bcrypt
-// password hash and bookkeeping fields the worker never reads — the worker's
-// own SETTINGS_KEYS list is the consumer side of this list.
-const WORKER_SETTINGS_KEYS = ['autoreply', 'autostatus', 'statusReact', 'reactEmojis', 'antideleteMsg', 'antideleteStatus', 'antiTagStatus', 'presence', 'mode', 'anticall', 'botName', 'botInstructions', 'antilink', 'groupAdmin', 'groupChatAI', 'antivv', 'allow', 'block', 'persona', 'admins', 'commandPrefix', 'voiceNotes'];
-function workerSettingsPayload(row) {
-    const out = {};
-    if (!row) return out;
-    for (const k of WORKER_SETTINGS_KEYS) {
-        if (row[k] !== undefined) out[k] = row[k];
-    }
-    // .persona and botInstructions are the same concept (KEYMAP maps persona
-    // → botInstructions when persisting). Keep the worker's persona field in
-    // sync so .settings display shows the right value after a settings
-    // round-trip or worker restart.
-    if (out.persona === undefined || !out.persona) out.persona = out.botInstructions || '';
-    return out;
-}
+const { workerSettingsPayload, DEFAULT_REACTIONS } = require('./lib/worker-settings');
 function loadMaxInstances() {
     // Clamp the env value too: a negative/zero MAX_INSTANCES used to make the
     // capacity check reject every start, leaving the platform unable to run
@@ -165,24 +147,16 @@ let keepAliveTimer = null;
 let keepAliveState = null;   // keep-alive telemetry (surfaced on /health)
 // Append-only audit trail for privileged actions (admin panel, user account).
 const auditLog = new AuditLog({ file: path.join(SESSION_BASE, 'audit.log') });
-const lastQrCache = new Map(); // username -> { qr, qrDataUrl } — survives restarts
 const lastPairingCodeCache = new Map(); // username -> { code, phone, ts } — survives restarts
 const startingLock = new Set(); // prevent duplicate spawns
-const pendingRestarts = new Map(); // username -> timeout handle
 const startupWatchdogs = new Map(); // username -> timeout handle
 const crashCounts = new Map(); // username -> consecutive crash count
-const wipeCounts = new Map();  // username -> consecutive session-wipe count
-const crashKinds = new Map();   // username -> 'code' | 'startup' | 'session' | 'unknown'
-const startedAtMap = new Map(); // username -> timestamp of last spawn
-const CRASH_WINDOW_MS = 60000;
-const CRASH_LIMIT = 3;
 
-function clearPendingRestart(username) {
-    if (pendingRestarts.has(username)) {
-        clearTimeout(pendingRestarts.get(username));
-        pendingRestarts.delete(username);
-    }
-}
+const recovery = require('./lib/worker-recovery').createRecovery({
+    readDB, dbTransaction, start: startUserBot,
+    occupied: username => instances.has(username) || replacingWorkers.has(username) || startingLock.has(username)
+});
+const clearPendingRestart = recovery.clear;
 
 function clearStartupWatchdog(username) {
     if (startupWatchdogs.has(username)) {
@@ -191,8 +165,27 @@ function clearStartupWatchdog(username) {
     }
 }
 
+// Call only after the requested stop or deletion has been persisted.
+async function stopUserBot(username) {
+    clearPendingRestart(username);
+    clearStartupWatchdog(username);
+    const inst = instances.get(username);
+    if (inst) {
+        inst.stopRequested = true;
+        inst.status = 'stopping';
+        await stopWorker(inst.child);
+        const current = instances.get(username);
+        if (current && current !== inst) return;
+        instances.delete(username);
+    }
+    startingLock.delete(username);
+    crashCounts.delete(username);
+    lastPairingCodeCache.delete(username);
+}
+
 async function startUserBot(username, clearSession = false, force = false, phoneNumber = null) {
-    if (replacingWorkers.has(username)) return 'busy';
+    if (!isValidUsername(username)) throw Object.assign(new Error('Invalid account name'), { status: 400 });
+    if (replacingWorkers.has(username) || instances.get(username)?.stopRequested) return 'busy';
     const cooling = instances.get(username)?.retryAt;
     if (cooling && cooling > Date.now()) throw Object.assign(new Error('Connection retry is cooling down. Please wait.'), { status: 429 });
     if (shuttingDown) throw Object.assign(new Error('Server is shutting down'), { status: 503 });
@@ -210,15 +203,15 @@ async function startUserBot(username, clearSession = false, force = false, phone
         return 'capacity';
     }
 
-    const accounts = loadDB();
+    const accounts = readDB();
     if (!Object.hasOwn(accounts, username)) throw Object.assign(new Error('Unknown account'), { status: 404 });
     const account = accounts[username];
-    if (!account.isAdmin && account.rentalExpiresAt && Date.now() >= account.rentalExpiresAt) {
+    if (account.suspended) throw Object.assign(new Error('Account suspended'), { status: 403 });
+    if (rentalExpired(account)) {
         throw Object.assign(new Error('Rental expired'), { status: 403 });
     }
     clearPendingRestart(username);
     clearStartupWatchdog(username);
-    lastQrCache.delete(username);
     lastPairingCodeCache.delete(username);
 
     // Wait for the old process to exit before opening another socket or
@@ -229,25 +222,25 @@ async function startUserBot(username, clearSession = false, force = false, phone
         try {
             existing.status = 'stopping';
             await stopWorker(existing.child);
-            if (existing.stopRequested || shuttingDown || !Object.hasOwn(readDB(), username)) return 'busy';
+            const current = readDB()[username];
+            if (existing.stopRequested || shuttingDown || !current?.running || current.suspended || current.createdAt !== account.createdAt || rentalExpired(current)) return 'busy';
             if (instances.get(username) === existing) instances.delete(username);
             startingLock.delete(username);
         } finally { replacingWorkers.delete(username); }
     }
     if (shuttingDown) return 'busy';
     if (instances.size >= MAX_INSTANCES && !instances.has(username)) return 'capacity';
-    const orphans = isValidUsername(username) ? require('./lib/worker-cleanup')({
+    const orphans = require('./lib/worker-cleanup')({
         script: path.join(__dirname, 'bot_worker.js'), sessionBase: SESSION_BASE, username
-    }) : [];
+    });
     // Orphan cleanup signals the process but does not wait for it.
     // Refuse to fork until it has gone away.
-    if (orphans.length) throw Object.assign(new Error('Previous worker is shutting down. Retry shortly.'), { status: 503 });
+    if (orphans.length) throw Object.assign(new Error('Previous worker is shutting down. Retry shortly.'), { status: 503, code: 'WORKER_DRAINING' });
 
     startingLock.add(username);
 
     try {
         if (clearSession) {
-            lastQrCache.delete(username);
             lastPairingCodeCache.delete(username);
             const sessionDir = path.join(SESSION_BASE, username);
             if (fs.existsSync(sessionDir)) {
@@ -256,24 +249,17 @@ async function startUserBot(username, clearSession = false, force = false, phone
             }
         }
 
-        // No per-worker heap cap: let each bot use Node's default heap. Set
-        // WORKER_MEM_MB explicitly to impose a limit on constrained hosts.
-        const memMb = parseInt(process.env.WORKER_MEM_MB || '', 10);
-        const forkOpts = { silent: true };
-        if (Number.isFinite(memMb) && memMb > 0) forkOpts.execArgv = [`--max-old-space-size=${memMb}`];
-        const forkArgs = phoneNumber ? [username, String(phoneNumber).replace(/\D/g, '')] : [username];
-        const child = fork(path.join(__dirname, 'bot_worker.js'), forkArgs, forkOpts);
-        startedAtMap.set(username, Date.now());
+        let onlineSince = null;
+        const child = forkWorker(username, phoneNumber, undefined, workerSettingsPayload(readDB()[username]));
 
         child.on('message', (msg) => {
             const inst = instances.get(username);
             // A late message from a KILLED child must not mutate the replacement
             // instance (stale STATUS/QR/LOGGED_OUT would corrupt the new worker)
-            if (!inst || inst.child !== child) return;
+            if (!inst || inst.child !== child || inst.stopRequested || inst.status === 'stopping') return;
 
             switch (msg.type) {
                 case 'STATUS':
-                    if (inst.status === 'stopping') break;
                     inst.status = msg.status;
                     if (msg.status === 'online' || msg.status === 'connecting') inst.retryAt = null;
                     if (msg.status === 'connecting' && msg.newAttempt) inst.connectionStartedAt = Date.now();
@@ -281,32 +267,35 @@ async function startUserBot(username, clearSession = false, force = false, phone
                         inst.qr = null;
                         inst.qrDataUrl = null;
                         inst.pairingCode = null;
-                        lastQrCache.delete(username);
                         lastPairingCodeCache.delete(username);
                         if (msg.status === 'connecting') inst.errorMsg = null;
                     }
                     if (msg.status === 'online') {
+                        onlineSince ??= Date.now();
                         inst.phoneNumber = null;
                         inst.qr = null;
                         inst.qrDataUrl = null;
                         inst.pairingCode = null;
                         inst.errorMsg = null;
-                        lastQrCache.delete(username);
                         lastPairingCodeCache.delete(username);
-                        wipeCounts.delete(username);
                         clearStartupWatchdog(username);
                     }
                     break;
                 case 'PAIRING_CODE':
-                    if (!inst.phoneNumber || inst.phoneNumber !== msg.phone || inst.status === 'online') break;
+                    if (!inst.phoneNumber || inst.phoneNumber !== msg.phone || !['starting','connecting','pairing'].includes(inst.status)) break;
                     inst.status = 'pairing';
                     inst.errorMsg = null;
                     inst.pairingCode = msg.code;
                     lastPairingCodeCache.set(username, { code: msg.code, phone: msg.phone, ts: Date.now(), worker: child });
                     console.log(`[Manager] Pairing code received for ${username}`);
                     break;
+                case 'ACTIVITY':
+                    inst.activity = require('./lib/command-activity').snapshot(msg.data || {});
+                    break;
                 case 'METRICS':
-                    if (Number.isFinite(msg.rss) && Number.isFinite(msg.heapUsed)) inst.metrics = { rss: msg.rss, heapUsed: msg.heapUsed, cpuPercent: Number.isFinite(msg.cpuPercent) ? msg.cpuPercent : null, at: Date.now() };
+                    if (Number.isFinite(msg.rss) && Number.isFinite(msg.heapUsed)) {
+                        inst.metrics = { rss: msg.rss, heapUsed: msg.heapUsed, cpuPercent: msg.cpuPercent, at: Date.now() };
+                    }
                     break;
                 case 'QR':
                     if (inst.phoneNumber || ['online','stopping','stopped'].includes(inst.status) || typeof msg.qr !== 'string' || !msg.qr || inst.qr === msg.qr) break;
@@ -315,9 +304,7 @@ async function startUserBot(username, clearSession = false, force = false, phone
                     inst.qr = msg.qr;
                     inst.qrDataUrl = null;
                     inst.qrRevision = crypto.randomUUID();
-                    lastQrCache.set(username, { qr: msg.qr, qrDataUrl: null });
-                    // High error correction + a real quiet zone: the centre logo
-                    // and rounded container must not stop scanners reading it.
+                    // Keep a quiet zone around the QR for scanners.
                     console.log(`[Manager] QR ready for ${username}`);
                     inst.qrRenderPromise = QRCode.toDataURL(msg.qr, { width: 560, margin: 4, errorCorrectionLevel: 'H' });
                     inst.qrRenderPromise.then(url => {
@@ -325,8 +312,6 @@ async function startUserBot(username, clearSession = false, force = false, phone
                         // a stale callback must not overwrite a newer QR
                         const current = instances.get(username);
                         if (current === inst && current.qr === msg.qr && current.status === 'connecting') current.qrDataUrl = url;
-                        const cached = lastQrCache.get(username);
-                        if (cached && cached.qr === msg.qr) cached.qrDataUrl = url;
                     }).catch(e => {
                         console.error('[Manager] QR generation error:', e.message);
                         if (instances.get(username) === inst && inst.qr === msg.qr) inst.qrRenderPromise = null;
@@ -371,7 +356,12 @@ async function startUserBot(username, clearSession = false, force = false, phone
                     break;
                 case 'LOGGED_OUT':
                     console.log(`[Manager] ${username} reported logged out. Clearing running flag.`);
-                    dbTransaction((db) => { if (db[username]) db[username].running = false; });
+                    inst.stopRequested = true;
+                    inst.status = 'stopped';
+                    lastPairingCodeCache.delete(username);
+                    dbTransaction((db) => {
+                        if (Object.hasOwn(db, username) && db[username].createdAt === account.createdAt) db[username].running = false;
+                    });
                     break;
                 case 'ERROR':
                     inst.status = 'error';
@@ -379,16 +369,11 @@ async function startUserBot(username, clearSession = false, force = false, phone
                     inst.qr = null;
                     inst.qrDataUrl = null;
                     lastPairingCodeCache.delete(username);
-                    lastQrCache.delete(username);
                     inst.retryAt = Number.isFinite(msg.retryAt) ? msg.retryAt : null;
                     inst.errorMsg = msg.message || `Error (code ${msg.code})`;
                     console.log(`[Manager] ${username} reported error: ${inst.errorMsg}`);
                     break;
                 case 'CRASH': {
-                    // The worker died because of a BUG (not a broken session).
-                    // Remember it: the exit handler must never wipe a linked
-                    // session because of a code crash.
-                    crashKinds.set(username, msg.kind || 'code');
                     console.error(`[Manager] ${username} crashed (${msg.kind || 'code'}): ${msg.message || 'unknown'}`);
                     break;
                 }
@@ -409,17 +394,26 @@ async function startUserBot(username, clearSession = false, force = false, phone
                         commandprefix: 'commandPrefix',
                         ghost: 'presence'
                     };
+                    let committedSettings;
                     dbTransaction((db) => {
                         const u = db[username];
-                        if (!u || instances.get(username)?.child !== child) throw new Error('Worker no longer owns account');
+                        const active = instances.get(username);
+                        if (!u || u.createdAt !== account.createdAt || active?.child !== child ||
+                            active.stopRequested || active.status === 'stopping') throw new Error('Worker no longer owns account');
+                        if (Object.hasOwn(changes, 'mode')) {
+                            if (!['self', 'private', 'public'].includes(changes.mode)) throw new Error('Invalid command access');
+                            u.modeVersion = 2;
+                        }
                         for (const k of WORKER_EDITABLE_KEYS) {
                             if (Object.hasOwn(changes, k)) u[KEYMAP[k] || k] = changes[k];
                         }
                         if (Object.hasOwn(changes, 'persona')) u.persona = u.botInstructions;
                         u.updatedAt = Date.now();
+                        if (u.suspended || violatesPolicy(u)) throw Error('Feature restricted by administrator');
+                        committedSettings = workerSettingsPayload(u);
                     }).then(ok => {
                         if (instances.get(username)?.child !== child || !child.connected) return;
-                        try { child.send({ type: 'SETTINGS_ACK', requestId: msg.requestId, ok, settings: ok ? workerSettingsPayload(readDB()[username]) : undefined }, () => {}); } catch {}
+                        try { child.send({ type: 'SETTINGS_ACK', requestId: msg.requestId, ok, settings: ok ? committedSettings : undefined }, () => {}); } catch {}
                     });
                     break;
                 }
@@ -430,8 +424,7 @@ async function startUserBot(username, clearSession = false, force = false, phone
             console.log(`[Manager] Worker for ${username} exited (pid ${child.pid}, code ${code}, signal ${signal}). Active: ${instances.size - (instances.get(username)?.child === child ? 1 : 0)}/${MAX_INSTANCES}`);
             const isCurrent = instances.get(username)?.child === child;
             if (isCurrent) {
-                const restartPhone = instances.get(username)?.phoneNumber || null;
-                lastQrCache.delete(username);
+                const { phoneNumber: restartPhone, stopRequested } = instances.get(username);
                 lastPairingCodeCache.delete(username);
                 // (audit L9) the starting lock spans the worker's lifetime —
                 // only the CURRENT worker's exit may release it. A forced
@@ -441,92 +434,21 @@ async function startUserBot(username, clearSession = false, force = false, phone
                 startingLock.delete(username);
                 instances.delete(username);
                 clearStartupWatchdog(username);
-                let db;
-                try { db = loadDB(); } catch (e) {
-                    // A transient DB read error must never throw out of this
-                    // listener: uncaughtException tears down every user's bot.
-                    console.error(`[Manager] DB unreadable when ${username}'s worker exited:`, e.message);
-                    return;
-                }
-                if (!shuttingDown && !replacingWorkers.has(username) && db[username]?.running) {
-                    clearPendingRestart(username);
-                    // Track consecutive crashes: only clear the session if the worker
-                    // keeps dying within a short window (likely corrupt session state).
-                    let clearSession = false;
-                    const crashKind = crashKinds.get(username) || 'unknown';
-                    if (code !== 0) {
-                        const startedAt = startedAtMap.get(username) || 0;
-                        const crashedFast = Date.now() - startedAt < CRASH_WINDOW_MS;
-                        const count = crashedFast ? (crashCounts.get(username) || 0) + 1 : 0;
-                        if (count >= CRASH_LIMIT) {
-                            // A CODE crash (bug) must NEVER log the user out.
-                            // Only a session-level failure may wipe the session.
-                            if (crashKind === 'session') {
-                                clearSession = true;
-                            } else {
-                                console.error(`[Manager] ${username} crashed ${count}x (${crashKind}) — NOT clearing the session (code crash). Fix the bug; the account stays linked.`);
-                            }
-                            crashCounts.delete(username);
-                        } else {
-                            crashCounts.set(username, count);
-                        }
-                    } else {
+                if (!shuttingDown && !stopRequested && !replacingWorkers.has(username)) {
+                    const plan = restartPlan(crashCounts.get(username), onlineSince === null ? 0 : Date.now() - onlineSince);
+                    if (!plan) {
                         crashCounts.delete(username);
-                        startedAtMap.delete(username);
+                        console.error(`[Manager] Repeated exits for ${username}. Pausing until manual restart. Session preserved.`);
+                        recovery.queue(username, account.createdAt, 0, null, true);
+                        return;
                     }
-                    crashKinds.delete(username);
-                    if (clearSession) {
-                        // A wiped session still crash-looping means the account is
-                        // in a bad state (ban, invalid creds). After 2 wipes, stop
-                        // hammering — mark the bot stopped and require manual action.
-                        const wipes = (wipeCounts.get(username) || 0) + 1;
-                        wipeCounts.set(username, wipes);
-                        if (wipes >= 2) {
-                            console.log(`[Manager] ${username} keeps crashing after session wipes. Marking stopped — manual restart required.`);
-                            wipeCounts.delete(username);
-                            crashCounts.delete(username);
-                            dbTransaction((db) => { if (db[username]) db[username].running = false; });
-                            return;
-                        }
-                    }
-                    console.log(`[Manager] Restarting ${username} in 3s${clearSession ? ' (clearing session)' : ''}...`);
-                    const tid = setTimeout(async () => {
-                        pendingRestarts.delete(username);
-                        let db2;
-                        try { db2 = loadDB(); } catch (e) {
-                            console.error(`[Manager] DB unreadable during restart of ${username}:`, e.message);
-                            return;
-                        }
-                        if (db2[username]?.running) {
-                            let started;
-                            try { started = await startUserBot(username, clearSession, false, restartPhone); }
-                            catch (err) {
-                                // fork() can throw (EMFILE/EAGAIN); a throw in a
-                                // timer callback would take down the manager and
-                                // every other bot with it. Clear the flag too so a
-                                // ghost "running" account isn't stranded in admin.
-                                console.error(`[Manager] Restart of ${username} failed:`, err.message);
-                                dbTransaction((db) => { if (db[username]) db[username].running = false; });
-                                return;
-                            }
-                            if (started === 'capacity') {
-                                // Slots filled while we waited — don't strand a
-                                // ghost "running" state the dashboard can't start
-                                console.log(`[Manager] ${username} restart aborted: capacity full. Marking stopped.`);
-                                dbTransaction((db) => { if (db[username]) db[username].running = false; });
-                            }
-                        } else {
-                            console.log(`[Manager] ${username} was stopped during restart delay. Skipping.`);
-                        }
-                    }, 3000);
-                    pendingRestarts.set(username, tid);
+                    crashCounts.set(username, plan.failures);
+                    console.log(`[Manager] Restarting ${username} in ${plan.delay / 1000}s`);
+                    recovery.queue(username, account.createdAt, plan.delay, restartPhone);
                 }
             } else if (!instances.has(username)) {
-                // No restart coming — a cached QR for a dead worker is stale,
-                // and with no replacement worker the lock must go too (a stop
-                // can remove the instance before its exit event fires).
+                // A stopped worker may have been removed before its exit event.
                 startingLock.delete(username);
-                lastQrCache.delete(username);
                 lastPairingCodeCache.delete(username);
             }
         });
@@ -535,8 +457,7 @@ async function startUserBot(username, clearSession = false, force = false, phone
             console.error(`[Manager] Worker error for ${username}:`, err.message);
         });
 
-        child.stderr.pipe(process.stderr);
-        child.stdout.resume();
+        if (!child.pid) throw Object.assign(new Error('Worker could not start'), { status: 503 });
 
         let cachedPpUrl = null;
         try {
@@ -557,7 +478,7 @@ async function startUserBot(username, clearSession = false, force = false, phone
             errorMsg: null
         });
 
-        console.log(`[Manager] Forked worker for ${username} (pid ${child.pid}). Active: ${instances.size}/${MAX_INSTANCES}`);
+        console.log(`[Manager] Assigned worker for ${username} (pid ${child.pid}). Active: ${instances.size}/${MAX_INSTANCES}`);
 
         // The exit handler owns restart scheduling. Never fork while the
         // watchdog's previous worker is still alive.
@@ -610,12 +531,12 @@ if (!effectiveSecret) {
 }
 // File-backed store instead of the leaky MemoryStore: sessions survive
 // restarts on a persistent disk and expired ones get swept.
-const { FileSessionStore } = require('./lib/session-store');
+const { FileSessionStore, webSessionDirectory } = require('./lib/session-store');
 const sessionStore = new FileSessionStore({
     // Honor SESSION_DIR like lib/db.js and bot_worker.js do — a hard-coded
     // __dirname/session put web sessions outside a mounted volume and outside
     // the directory the smoke test isolates.
-    dir: require('path').join(SESSION_BASE, 'sessions'),
+    dir: webSessionDirectory(SESSION_BASE),
     ttl: 24 * 60 * 60 * 1000
 });
 // Whether the session cookie may only travel over TLS.
@@ -674,13 +595,32 @@ app.use((req, res, next) => {
     }
     next();
 });
-app.get('/api/csrf', (req, res) => {
-    // Opaque context for the browser to detect a session/account change.
-    // Never expose the HttpOnly session ID itself.
-    const context = crypto.createHmac('sha256', effectiveSecret)
+// A second browser tab can change the session cookie between dashboard polls.
+// Reject a stale page before returning another account's data to its controls.
+function sessionContext(req) {
+    return crypto.createHmac('sha256', effectiveSecret)
         .update('csrf-context:' + req.sessionID).digest('hex');
+}
+app.use('/api', (req, res, next) => {
+    const expected = req.get('X-Session-Context');
+    if (req.method === 'GET' && expected && expected !== sessionContext(req)) {
+        return res.status(401).json({ error: 'Your session changed. Reload this page.' });
+    }
+    next();
+});
+function currentLogin(user, db) {
+    if (!user || !Object.hasOwn(db, user.username)) return false;
+    const row = db[user.username];
+    return !row.suspended && (row.createdAt || 0) === (user.createdAt || 0) &&
+        (row.passwordVersion || 0) === (user.passwordVersion || 0);
+}
+
+app.get('/api/csrf', (req, res) => {
+    const context = sessionContext(req);
     res.set('Cache-Control', 'no-store');
-    res.json({ token: req.session.csrf, context, authenticated: !!req.session.user });
+    const user = req.session.user;
+    const authenticated = !!user && currentLogin(user, readDB());
+    res.json({ token: req.session.csrf, context, authenticated });
 });
 
 function requireUser(req, res, next) {
@@ -697,7 +637,7 @@ function requireUser(req, res, next) {
         if (req.path.startsWith('/api')) return res.status(503).json({ status: 'error', message: 'Service temporarily unavailable.' });
         return res.status(503).send('Service temporarily unavailable.');
     }
-    if (!db[req.session.user.username]) {
+    if (!Object.hasOwn(db, req.session.user.username)) {
         req.session.destroy();
         if (req.path.startsWith('/api')) return res.status(401).json({ status: 'error', message: 'Not authenticated.' });
         return res.redirect('/login');
@@ -705,7 +645,7 @@ function requireUser(req, res, next) {
     // (audit L8) stale-cookie invalidation: when a username re-registers, the
     // account row is new. A session cookie issued to the PREVIOUS account
     // holder carries the old createdAt epoch — reject it.
-    if ((db[req.session.user.username].createdAt || 0) !== (req.session.user.createdAt || 0)) {
+    if (!currentLogin(req.session.user, db)) {
         req.session.destroy();
         if (req.path.startsWith('/api')) return res.status(401).json({ status: 'error', message: 'Session expired. Please sign in again.' });
         return res.redirect('/login');
@@ -777,28 +717,24 @@ app.get('/login', (req, res) => {
 
 // Pre-computed hash so the login handler always runs one bcrypt compare —
 // unknown usernames must be indistinguishable from wrong passwords by timing.
-const DUMMY_HASH = bcrypt.hashSync('nova-timing-dummy-pw', 10);
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(32).toString('hex'), 10);
 app.post(['/login', '/api/login'], loginLimiter, ah(async (req, res) => {
     const { username, password } = req.body || {};
     // Repeated form fields arrive as arrays — .trim() on an array used to
     // throw a TypeError (500) instead of rejecting the login.
     if (typeof username !== 'string' || typeof password !== 'string') return res.status(401).json({ error: 'Invalid username or password.' });
-    const cleanUser = username.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (!cleanUser || !isValidUsername(cleanUser) || !password || password.length < 6 || password.length > 100) return res.status(401).json({ error: 'Invalid username or password.' });
+    const cleanUser = username.trim().toLowerCase();
+    if (!cleanUser || !isValidUsername(cleanUser) || !password || password.length < 6 || Buffer.byteLength(password, 'utf8') > 72) return res.status(401).json({ error: 'Invalid username or password.' });
     
-    const db = loadDB();
-    // Always run one bcrypt compare — unknown users must be indistinguishable
-    // from wrong-password users by response timing (user enumeration).
-    // Short-circuiting on `!!db[cleanUser]` first skipped the compare entirely
-    // for unknown usernames (~0ms vs ~100ms for a real one), so the DUMMY_HASH
-    // path below never even executed. Compute the hash target first, compare
-    // always.
-    const pwHash = db[cleanUser]?.password || DUMMY_HASH;
-    // Always run the compare — short-circuiting on !!db[cleanUser] first
-    // would skip the ~100ms bcrypt work for unknown usernames, leaking
-    // whether an account exists via response timing.
+    const db = readDB();
+    // Keep comparison work uniform, but never authenticate a placeholder.
+    const storedHash = Object.hasOwn(db, cleanUser) && db[cleanUser].password;
+    const pwHash = typeof storedHash === 'string' && storedHash ? storedHash : DUMMY_HASH;
     const pwMatch = await bcrypt.compare(password, pwHash);
-    const ok = !!db[cleanUser] && pwMatch;
+    // Password verification yields to other requests, including account deletion.
+    const current = readDB();
+    const ok = pwMatch && pwHash !== DUMMY_HASH && Object.hasOwn(current, cleanUser) &&
+        !current[cleanUser].suspended && current[cleanUser].createdAt === db[cleanUser].createdAt && current[cleanUser].password === pwHash;
     if (ok) {
         req.session.regenerate((regenErr) => {
             if (regenErr) {
@@ -811,6 +747,7 @@ app.post(['/login', '/api/login'], loginLimiter, ah(async (req, res) => {
             req.session.user = {
                 username: cleanUser,
                 createdAt: db[cleanUser].createdAt || 0,
+                passwordVersion: db[cleanUser].passwordVersion || 0,
                 // Session manager metadata (returned by /api/sessions).
                 ip: req.ip || req.socket?.remoteAddress || null,
                 ua: String(req.headers['user-agent'] || '').slice(0, 200),
@@ -842,6 +779,53 @@ app.post(['/login', '/api/login'], loginLimiter, ah(async (req, res) => {
         return;
     }
     res.status(401).json({ error: 'Invalid username or password.' });
+}));
+
+app.patch('/api/account/profile', writeLimiter, requireUser, ah(async (req, res) => {
+    const { username, createdAt } = req.session.user;
+    const name = req.body?.displayName;
+    if (typeof name !== 'string' || name.trim().length > 50 || /[\x00-\x1f\x7f]/.test(name)) {
+        return res.status(400).json({ error: 'Use up to 50 characters on one line.' });
+    }
+    const saved = await dbTransaction(db => {
+        if ((db[username]?.createdAt ?? 0) !== createdAt || !Object.hasOwn(db, username)) throw Error('Account changed');
+        db[username].displayName = name.trim();
+        db[username].updatedAt = Date.now();
+    });
+    if (!saved) return res.status(503).json({ error: 'Could not save your profile.' });
+    res.json({ ok:true, displayName:name.trim() });
+}));
+
+app.post('/api/account/password', requireUser, loginLimiter, ah(async (req, res) => {
+    const { username, createdAt } = req.session.user;
+    const { currentPassword, newPassword } = req.body || {};
+    if (typeof currentPassword !== 'string' || Buffer.byteLength(currentPassword) > 72 ||
+        typeof newPassword !== 'string' || newPassword.length < 6 || Buffer.byteLength(newPassword) > 72) {
+        return res.status(400).json({ error:'Use at least 6 characters and at most 72 UTF-8 bytes.' });
+    }
+    const original = readDB()[username];
+    if (!await bcrypt.compare(currentPassword, original.password)) {
+        return res.status(403).json({ error:'Current password is incorrect.' });
+    }
+    if (currentPassword === newPassword) return res.status(400).json({ error:'Choose a different password.' });
+    const hash = await bcrypt.hash(newPassword, 10);
+    const version = (original.passwordVersion || 0) + 1;
+    let conflict = false;
+    const saved = await dbTransaction(db => {
+        const row = db[username];
+        if (!row || (row.createdAt || 0) !== createdAt || row.password !== original.password || !currentLogin(req.session.user, db)) {
+            conflict = true;
+            throw Error('Account changed');
+        }
+        row.password = hash;
+        row.passwordVersion = version;
+        row.updatedAt = Date.now();
+    });
+    if (conflict) return res.status(409).json({error:'Account changed. Sign in again.'});
+    if (!saved) return res.status(503).json({error:'Password could not be saved.'});
+    req.session.user.passwordVersion = version;
+    auditLog.record('user.password.change', username, {ip:req.ip});
+    req.session.save(err => res.json({ok:true, signInRequired:!!err}));
 }));
 
 app.get(['/register', '/register.html'], (req, res) => {
@@ -880,7 +864,7 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
         }
     }
 
-    const cleanUser = username.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    const cleanUser = username.trim().toLowerCase();
     if (!isValidUsername(cleanUser)) return res.status(400).json({ error: 'Username must be 2-20 alphanumeric characters.' });
 
     const hashed = await bcrypt.hash(password, 10);
@@ -891,7 +875,10 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
     try {
         await runExclusive(async () => {
         const db = loadDB();
-        if (Object.hasOwn(db, cleanUser)) { taken = true; return; }
+        // Never reassign credentials left by an incomplete account deletion.
+        const oldDir = path.join(SESSION_BASE, cleanUser);
+        if (Object.hasOwn(db, cleanUser) || instances.has(cleanUser) || replacingWorkers.has(cleanUser) ||
+            (fs.existsSync(oldDir) && fs.readdirSync(oldDir).length)) { taken = true; return; }
         const firstUser = Object.keys(db).length === 0;
         // The check, reservation and account save share the same queue as
         // all invite/account mutations. Reserve first so a power failure
@@ -931,12 +918,12 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
             antiTagStatus: false,
             antivv: true,
             presence: 'auto',
-            mode: 'self',
+            mode: 'self', modeVersion: 2,
             anticall: false,
             antilink: false,
             groupAdmin: false,
             groupChatAI: false,
-            voiceNotes: false,
+            voiceNotes: false, imageAI: false, voiceReplies: false,
             commandPrefix: '.',
             isAdmin: adminUsernameList().includes(cleanUser) || firstUser,
             rentalDays,
@@ -946,14 +933,16 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
             block: [],
             persona: '',
             admins: [],
-            reactEmojis: '❤️,🖤,💚,🤍,💙,🩷,🩵',
+            reactEmojis: DEFAULT_REACTIONS.join(','),
             botName: '',
             botInstructions: '',
             running: false
         };
         const oldUses = inviteEntry?.uses || 0;
+        const oldClaimedAt = inviteEntry?.claimedAt;
         if (inviteEntry) {
             inviteEntry.uses = oldUses + 1;
+            if (inviteEntry.maxUses && inviteEntry.uses >= inviteEntry.maxUses) inviteEntry.claimedAt = Date.now();
             saveInvites(activeInvites);
         }
         try { await saveDB(db); }
@@ -961,6 +950,7 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
             if (inviteEntry) {
                 try {
                     inviteEntry.uses = oldUses;
+                    inviteEntry.claimedAt = oldClaimedAt;
                     saveInvites(activeInvites);
                 } catch (rollbackError) {
                     console.error('[Manager] Could not roll back invite reservation:', rollbackError.message);
@@ -980,7 +970,7 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
     if (taken) return res.status(409).json({ error: 'Registration failed.' });
     // Fail-closed guard: if the transaction itself errored (disk trouble), no
     // account was created — don't send the user to login as if it worked.
-    try { if (!loadDB()[cleanUser]) return res.status(500).json({ error: 'Registration failed due to a server error. Please try again.' }); }
+    try { if (!readDB()[cleanUser]) return res.status(500).json({ error: 'Registration failed due to a server error. Please try again.' }); }
     catch (e) { return res.status(503).json({ error: 'Service temporarily unavailable. Please try again.' }); }
     // JSON/API clients (v2 frontend) expect a JSON response and an
     // authenticated session immediately; form clients expect the legacy
@@ -1022,6 +1012,41 @@ app.post(['/register', '/api/register'], registerLimiter, ah(async (req, res) =>
     res.redirect('/login');
 }));
 
+// Apply settings to the worker only after the atomic database write succeeds.
+async function saveUserSettings(user, change) {
+    const { username, createdAt } = user;
+    let settings, modeVersion, restricted;
+    const saved = await dbTransaction(db => {
+        if (!Object.hasOwn(db, username) || (db[username].createdAt || 0) !== createdAt) {
+            throw new Error('Account changed while saving settings');
+        }
+        if (!currentLogin(user, db)) throw Error('Account changed');
+        change(db);
+        if (violatesPolicy(db[username])) {
+            restricted = true;
+            throw Error('Feature restricted by administrator');
+        }
+        const row = db[username];
+        if (!row.groupAdmin) row.antilink = false;
+        row.updatedAt = Date.now();
+        settings = workerSettingsPayload(row);
+        modeVersion = row.modeVersion;
+    });
+    if (restricted) throw Object.assign(Error('Restricted feature'), { status: 403 });
+    if (!saved) return false;
+    const child = instances.get(username)?.child;
+    if (child?.connected) {
+        try {
+            child.send({ type: 'SETTINGS', settings }, err => {
+                if (err) console.warn('[Manager] Could not sync worker settings:', err.message);
+            });
+        }
+        catch (err) { console.warn('[Manager] Could not sync worker settings:', err.message); }
+    }
+    // The API needs the access schema version to preserve explicit self mode with listed admins.
+    return { ...settings, modeVersion };
+}
+
 const ALLOWED_FEATURES = new Set(['autoreply', 'antideleteMsg', 'antideleteStatus', 'autostatus', 'statusReact', 'anticall', 'antilink', 'groupAdmin', 'antiTagStatus', 'antivv', 'mode']);
 const ALLOWED_PRESENCE = new Set(['auto', 'none', 'off', 'online', 'typing', 'recording']);
 app.post('/settings/toggle', writeLimiter, requireUser, ah(async (req, res) => {
@@ -1029,13 +1054,16 @@ app.post('/settings/toggle', writeLimiter, requireUser, ah(async (req, res) => {
     auditLog.record('user.setting.toggle', req.session.user.username, { ip: req.ip, feature });
     if (!feature || !ALLOWED_FEATURES.has(feature)) return res.status(400).json({ status: 'error', message: 'Invalid feature.' });
     const username = req.session.user.username;
+    if (feature === 'autoreply' && !readDB()[username].autoreply && !getGroqStatus().configured) {
+        return res.status(400).json({ status: 'error', message: 'ChatAI requires a server Groq API key.' });
+    }
     let enabled;
-    const saved = await dbTransaction((db) => {
-        if (!db[username]) return;
+    const saved = await saveUserSettings(req.session.user, (db) => {
         if (feature === 'mode') {
-            // mode is 'self'|'public', not boolean
+            // Legacy toggle restores restricted access when public commands are disabled.
             enabled = db[username].mode !== 'public';
-            db[username].mode = enabled ? 'public' : 'self';
+            db[username].mode = enabled ? 'public' : (db[username].admins?.length ? 'private' : 'self');
+            db[username].modeVersion = 2;
         } else {
             if (feature === 'antilink' && !db[username].groupAdmin) {
                 // Anti-Link is a group-admin tool — it can only be switched on
@@ -1043,7 +1071,9 @@ app.post('/settings/toggle', writeLimiter, requireUser, ah(async (req, res) => {
                 enabled = false;
                 db[username].antilink = false;
             } else {
-                db[username][feature] = !db[username][feature];
+                const current = workerSettingsPayload(db[username])[feature];
+                const defaultOn = ['autostatus', 'statusReact', 'antivv'].includes(feature);
+                db[username][feature] = !(current ?? defaultOn);
                 enabled = db[username][feature];
             }
         }
@@ -1051,12 +1081,6 @@ app.post('/settings/toggle', writeLimiter, requireUser, ah(async (req, res) => {
         // of those tools, so it must not stay active on its own.
         if (feature === 'groupAdmin' && !enabled && db[username].antilink) {
             db[username].antilink = false;
-        }
-        const inst = instances.get(username);
-        if (inst && inst.child) {
-            // A dead/reconnecting child must not abort the DB save
-            try { inst.child.send({ type: 'SETTINGS', settings: workerSettingsPayload(db[username]) }); }
-            catch (e) { console.warn(`[Manager] Worker unreachable for ${username} (will pick up settings on next load): ${e.message}`); }
         }
     });
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not save the setting. Try again.' });
@@ -1068,17 +1092,12 @@ app.post('/settings/update-emojis', writeLimiter, requireUser, ah(async (req, re
     if (!emojis || typeof emojis !== 'string' || emojis.length > 500) {
         return res.status(400).json({ status: 'error', message: 'Invalid emoji input.' });
     }
-    const cleaned = emojis.split(',').map(s => s.replace(/[^\p{So}\p{Sk}\uFE0F\u200D]/gu, '').trim()).filter(Boolean).join(',');
-    if (!cleaned) return res.status(400).json({ status: 'error', message: 'No valid emojis found.' });
+    const parsed = parseEmojis(emojis);
+    if (!parsed) return res.status(400).json({ status: 'error', message: 'Choose up to 10 emojis.' });
+    const cleaned = parsed.join(', ');
     const username = req.session.user.username;
-    const saved = await dbTransaction((db) => {
-        if (!db[username]) return;
+    const saved = await saveUserSettings(req.session.user, (db) => {
         db[username].reactEmojis = cleaned;
-        const inst = instances.get(username);
-        if (inst && inst.child) {
-            try { inst.child.send({ type: 'SETTINGS', settings: workerSettingsPayload(db[username]) }); }
-            catch (e) { console.warn(`[Manager] Worker unreachable for ${username}: ${e.message}`); }
-        }
     });
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not save the emojis. Try again.' });
     res.json({ status: 'ok' });
@@ -1091,17 +1110,11 @@ app.post('/settings/bot-profile', writeLimiter, requireUser, ah(async (req, res)
     const hasInstr = botInstructions !== undefined;
     const instr = hasInstr ? String(botInstructions ?? '').slice(0, 1000) : null;
     const username = req.session.user.username;
-    const saved = await dbTransaction((db) => {
-        if (!db[username]) return;
+    const saved = await saveUserSettings(req.session.user, (db) => {
         // botName is only touched when explicitly provided — saving
         // instructions must not wipe an existing name
         if (botName !== undefined) db[username].botName = String(botName).trim().slice(0, 30);
-        if (hasInstr) db[username].botInstructions = instr;
-        const inst = instances.get(username);
-        if (inst && inst.child) {
-            try { inst.child.send({ type: 'SETTINGS', settings: workerSettingsPayload(db[username]) }); }
-            catch (e) { console.warn(`[Manager] Worker unreachable for ${username}: ${e.message}`); }
-        }
+        if (hasInstr) db[username].persona = db[username].botInstructions = instr;
     });
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not save the instructions. Try again.' });
     res.json({ status: 'ok' });
@@ -1120,14 +1133,8 @@ app.post('/settings/update-lists', writeLimiter, requireUser, ah(async (req, res
         cleaned = value.split(/[\n,;\s.]+/).map(s => s.replace(/[^0-9]/g, '')).filter(v => v.length >= 8 && v.length <= 15);
         if (cleaned.length > 200) return res.status(400).json({ status: 'error', message: 'List too long (max 200 numbers).' });
     }
-    const saved = await dbTransaction((db) => {
-        if (!db[username]) return;
+    const saved = await saveUserSettings(req.session.user, (db) => {
         db[username][key] = cleaned;
-        const inst = instances.get(username);
-        if (inst && inst.child) {
-            try { inst.child.send({ type: 'SETTINGS', settings: workerSettingsPayload(db[username]) }); }
-            catch (e) { console.warn(`[Manager] Worker unreachable for ${username}: ${e.message}`); }
-        }
     });
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not save the list. Try again.' });
     res.json({ status: 'ok' });
@@ -1145,14 +1152,8 @@ app.post('/api/backup/import', writeLimiter, requireUser, ah(async (req, res) =>
     } catch (e) {
         return res.status(400).json({ status: 'error', message: e.message });
     }
-    const saved = await dbTransaction((db) => {
-        if (!db[username]) return;
+    const saved = await saveUserSettings(req.session.user, (db) => {
         backup.importUser(db, username, req.body || {});
-        const inst = instances.get(username);
-        if (inst && inst.child) {
-            try { inst.child.send({ type: 'SETTINGS', settings: workerSettingsPayload(db[username]) }); }
-            catch (e) { console.warn(`[Manager] Worker unreachable for ${username}: ${e.message}`); }
-        }
     });
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not import the backup.' });
     res.json({ status: 'ok', applied: result.applied });
@@ -1165,91 +1166,71 @@ app.post('/settings/presence', writeLimiter, requireUser, ah(async (req, res) =>
         return res.status(400).json({ status: 'error', message: 'Invalid presence value.' });
     }
     const username = req.session.user.username;
-    const saved = await dbTransaction((db) => {
-        if (!db[username]) return;
+    const saved = await saveUserSettings(req.session.user, (db) => {
         db[username].presence = presence;
-        const inst = instances.get(username);
-        if (inst && inst.child) {
-            try { inst.child.send({ type: 'SETTINGS', settings: workerSettingsPayload(db[username]) }); }
-            catch (e) { console.warn(`[Manager] Worker unreachable for ${username}: ${e.message}`); }
-        }
     });
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not save the presence. Try again.' });
     res.json({ status: 'ok' });
 }));
 
+// The legacy dashboard and administrator routes share the same durable
+// start path. A storage failure must never leave a new, untracked worker.
+async function startFromDashboard(username, res, force = false) {
+    const row = readDB()[username];
+    if (row.suspended) return res.status(403).json({error:'Account suspended.'});
+    if (rentalExpired(row)) return res.status(403).json({ status: 'error', message: 'Rental expired.' });
+    if (replacingWorkers.has(username) || instances.get(username)?.stopRequested || (!force && startingLock.has(username))) {
+        return res.status(409).json({ status: 'error', message: 'Bot is already running or changing state.' });
+    }
+    if (instances.size >= MAX_INSTANCES && !instances.has(username)) {
+        return res.status(503).json({ status: 'error', message: 'No worker slots are available.' });
+    }
+    const saved = await dbTransaction(db => {
+        if (!Object.hasOwn(db, username) || db[username].createdAt !== row.createdAt || db[username].suspended) throw new Error('Account changed');
+        db[username].running = true;
+        db[username].updatedAt = Date.now();
+    });
+    if (!saved) return res.status(503).json({ status: 'error', message: 'Could not save the requested start.' });
+    let started;
+    try {
+        started = await startUserBot(username, false, force);
+    } finally {
+        if (started !== 'started' && !instances.has(username) && !replacingWorkers.has(username)) {
+            await dbTransaction(db => {
+                if (Object.hasOwn(db, username) && db[username].createdAt === row.createdAt && !instances.has(username)) {
+                    db[username].running = false;
+                }
+            });
+        }
+    }
+    if (started !== 'started') return res.status(started === 'busy' ? 409 : 503).json({ status: 'error', message: 'Cannot start the bot right now.' });
+    res.json({ status: 'ok' });
+}
+
 app.post('/bot/start', writeLimiter, requireUser, ah(async (req, res) => {
     const username = req.session.user.username;
-    if (instances.size >= MAX_INSTANCES && !instances.has(username)) {
-        return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    }
-    clearPendingRestart(username);
-    const started = await startUserBot(username, false);
-    if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
-    if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    const saved = await dbTransaction((db) => {
-        if (instances.has(username) && db[username]) db[username].running = true;
-    });
-    if (!saved) return res.status(500).json({ status: 'error', message: 'Bot started, but the account state could not be saved. It may not auto-restart after a server reboot.' });
-    res.json({ status: 'ok' });
+    await startFromDashboard(username, res);
 }));
 
 app.post('/bot/stop', writeLimiter, requireUser, ah(async (req, res) => {
     const username = req.session.user.username;
-    clearPendingRestart(username);
-    clearStartupWatchdog(username);
     const saved = await dbTransaction((db) => { if (!db[username]) return; db[username].running = false; });
     // Don't kill the worker if the state could not be persisted — otherwise a
     // reboot would auto-start the bot the user just stopped.
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not save the account state. Try again.' });
-    const inst = instances.get(username);
-    if (inst && inst.child) {
-        inst.stopRequested = true;
-        inst.status = 'stopping';
-        await stopWorker(inst.child);
-        if (instances.get(username) === inst) instances.delete(username);
-    }
-    // Purge crash/wipe/QR bookkeeping for a manual stop
-    crashCounts.delete(username);
-    wipeCounts.delete(username);
-    startedAtMap.delete(username);
-    lastQrCache.delete(username);
-    lastPairingCodeCache.delete(username);
+    await stopUserBot(username);
     res.json({ status: 'ok' });
 }));
 
-app.post('/bot/restart', writeLimiter, requireUser, ah(async (req, res) => {
+app.post(['/bot/restart', '/api/session/restart'], writeLimiter, requireUser, ah(async (req, res) => {
     auditLog.record('user.bot.restart', req.session.user.username, { ip: req.ip });
     const username = req.session.user.username;
-    if (instances.size >= MAX_INSTANCES && !instances.has(username)) {
-        return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    }
-    const started = await startUserBot(username, false, true);
-    if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
-    if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    const saved = await dbTransaction((db) => {
-        if (!db[username]) return;
-        db[username].running = true;
-    });
-    if (!saved) return res.status(500).json({ status: 'error', message: 'Could not update the account. Try again.' });
-    res.json({ status: 'ok' });
+    await startFromDashboard(username, res, true);
 }));
 
 app.post('/api/refresh-qr', writeLimiter, requireUser, ah(async (req, res) => {
     const username = req.session.user.username;
-    if (instances.size >= MAX_INSTANCES && !instances.has(username)) {
-        return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    }
-    clearPendingRestart(username);
-    const started = await startUserBot(username, false, true);
-    if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
-    if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    const saved = await dbTransaction((db) => {
-        if (!db[username]) return;
-        db[username].running = true;
-    });
-    if (!saved) return res.status(500).json({ status: 'error', message: 'Could not update the account. Try again.' });
-    res.json({ status: 'ok' });
+    await startFromDashboard(username, res, true);
 }));
 
 // (audit L4) logout is now POST + CSRF (the global CSRF middleware covers it) —
@@ -1280,27 +1261,27 @@ app.post('/api/logout', (req, res) => {
 
 function adminTarget(req) {
     const { username } = req.body || {};
-    const clean = String(username || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (!clean) return null;
+    const clean = typeof username === 'string' ? username.trim().toLowerCase() : '';
+    if (!isValidUsername(clean)) return null;
     let db;
-    try { db = loadDB(); } catch (e) { return null; } // fail closed
-    return db[clean] ? clean : null;
+    try { db = readDB(); } catch (e) { return null; } // fail closed
+    return Object.hasOwn(db, clean) ? clean : null;
 }
 
 app.get('/api/admin/users', requireUser, requireAdmin, (req, res) => {
-    const db = loadDB();
+    const db = readDB();
     const users = Object.keys(db).map(u => {
         const inst = instances.get(u) || null;
         const data = db[u];
-        const rawStatus = inst ? inst.status : 'stopped';
-        let v2Status = rawStatus;
-        if (rawStatus === 'online') v2Status = 'connected';
-        else if (rawStatus === 'stopped' || rawStatus === 'offline' || rawStatus === 'error') v2Status = 'disconnected';
-        else if ((rawStatus === 'starting' || rawStatus === 'connecting') && inst && (inst.qr || inst.qrDataUrl)) v2Status = 'qr';
-        else if (rawStatus === 'starting') v2Status = 'connecting';
+        const pairing = freshPairing(inst, lastPairingCodeCache.get(u));
+        const v2Status = sessionStatus(inst, data, null, pairing);
         return {
             // v1 fields (legacy)
             username: u,
+            suspended: !!data.suspended,
+            blockedFeatures: data.blockedFeatures || [],
+            renewalDue: !!expiryReminder(data),
+            displayName: data.displayName || '',
             isAdmin: !!data.isAdmin,
             running: !!data.running,
             errorMsg: inst?.errorMsg || null,
@@ -1312,10 +1293,12 @@ app.get('/api/admin/users', requireUser, requireAdmin, (req, res) => {
                 autostatus: data.autostatus !== false,
                 statusReact: data.statusReact !== false,
                 anticall: !!data.anticall,
-                antilink: !!data.antilink,
+                antilink: !!data.groupAdmin && !!data.antilink,
                 groupAdmin: !!data.groupAdmin,
                 antiTagStatus: !!data.antiTagStatus,
-                antivv: !!data.antivv,
+                antivv: data.antivv !== false,
+                voiceNotes: !!data.voiceNotes, voiceReplies: !!data.voiceReplies, imageAI: !!data.imageAI,
+                groupChatAI: !!data.groupChatAI,
                 publicCommands: data.mode === 'public'
             },
             // v2-compat fields (new frontend)
@@ -1323,12 +1306,12 @@ app.get('/api/admin/users', requireUser, requireAdmin, (req, res) => {
             email: null,
             is_admin: !!data.isAdmin,
             created_at: data.createdAt ? new Date(data.createdAt).toISOString() : null,
-            enabled: !!data.running,
+            enabled: !!data.running && !rentalExpired(data),
             status: v2Status,
             updated_at: data.updatedAt ? new Date(data.updatedAt).toISOString() : null,
             rental_days: data.rentalDays || null,
             rental_expires_at: data.rentalExpiresAt ? new Date(data.rentalExpiresAt).toISOString() : null,
-            rentalExpired: !data.isAdmin && !!data.rentalExpiresAt && (Date.now() >= data.rentalExpiresAt),
+            rentalExpired: rentalExpired(data),
         };
     });
     console.log(`[Admin] users listed by ${req.session.user.username}: ${users.length}`);
@@ -1339,38 +1322,16 @@ app.post('/api/admin/bot/start', writeLimiter, requireUser, requireAdmin, ah(asy
     auditLog.record('admin.bot.start', req.session.user.username, { ip: req.ip, target: adminTarget(req) });
     const username = adminTarget(req);
     if (!username) return res.status(400).json({ status: 'error', message: 'Invalid user.' });
-    if (instances.size >= MAX_INSTANCES && !instances.has(username)) {
-        return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    }
-    clearPendingRestart(username);
-    const started = await startUserBot(username, false);
-    if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
-    if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    const saved = await dbTransaction((db) => { if (instances.has(username) && db[username]) db[username].running = true; });
-    if (!saved) return res.status(500).json({ status: 'error', message: 'Bot started, but the account state could not be saved. It may not auto-restart after a server reboot.' });
-    res.json({ status: 'ok' });
+    await startFromDashboard(username, res);
 }));
 
 app.post('/api/admin/bot/stop', writeLimiter, requireUser, requireAdmin, ah(async (req, res) => {
     auditLog.record('admin.bot.stop', req.session.user.username, { ip: req.ip, target: adminTarget(req) });
     const username = adminTarget(req);
     if (!username) return res.status(400).json({ status: 'error', message: 'Invalid user.' });
-    clearPendingRestart(username);
-    clearStartupWatchdog(username);
     const saved = await dbTransaction((db) => { if (!db[username]) return; db[username].running = false; });
     if (!saved) return res.status(500).json({ status: 'error', message: 'Could not save the account state. Try again.' });
-    const inst = instances.get(username);
-    if (inst && inst.child) {
-        inst.stopRequested = true;
-        inst.status = 'stopping';
-        await stopWorker(inst.child);
-        if (instances.get(username) === inst) instances.delete(username);
-    }
-    crashCounts.delete(username);
-    wipeCounts.delete(username);
-    startedAtMap.delete(username);
-    lastQrCache.delete(username);
-    lastPairingCodeCache.delete(username);
+    await stopUserBot(username);
     res.json({ status: 'ok' });
 }));
 
@@ -1378,18 +1339,7 @@ app.post('/api/admin/bot/restart', writeLimiter, requireUser, requireAdmin, ah(a
     auditLog.record('admin.bot.restart', req.session.user.username, { ip: req.ip, target: adminTarget(req) });
     const username = adminTarget(req);
     if (!username) return res.status(400).json({ status: 'error', message: 'Invalid user.' });
-    if (instances.size >= MAX_INSTANCES && !instances.has(username)) {
-        return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    }
-    const started = await startUserBot(username, false, true);
-    if (started === 'busy') return res.status(409).json({ status: 'error', message: 'Bot is already starting.' });
-    if (started === 'capacity') return res.status(503).json({ status: 'error', message: `Max capacity (${MAX_INSTANCES} bots) reached.` });
-    const saved = await dbTransaction((db) => {
-        if (!db[username]) return;
-        db[username].running = true;
-    });
-    if (!saved) return res.status(500).json({ status: 'error', message: 'Could not update the account. Try again.' });
-    res.json({ status: 'ok' });
+    await startFromDashboard(username, res, true);
 }));
 app.post('/api/admin/user/delete', writeLimiter, requireUser, requireAdmin, ah(async (req, res) => {
     auditLog.record('admin.user.delete', req.session.user.username, { ip: req.ip, target: adminTarget(req) });
@@ -1403,15 +1353,13 @@ app.post('/api/admin/user/delete', writeLimiter, requireUser, requireAdmin, ah(a
     const isLastAdmin = db[username]?.isAdmin && Object.values(db).filter(u => u.isAdmin).length <= 1;
     if (isLastAdmin) return res.status(400).json({ status: 'error', message: 'Cannot delete the last admin account.' });
 
-    clearPendingRestart(username);
-    clearStartupWatchdog(username);
 
     // Persist the deletion FIRST. The old order killed the worker and wiped
     // its session before this transaction; if the in-transaction last-admin
     // recount then refused to delete (a concurrent admin delete), the account
     // survived with a dead bot and no WhatsApp session.
     const txOk = await dbTransaction((db) => {
-        if (!db[username]) return;
+        if (!Object.hasOwn(db, username)) return;
         // Recount admins INSIDE the serialized transaction — the pre-transaction
         // snapshot could race a concurrent delete of the other admin.
         const isLastAdmin = db[username].isAdmin && Object.values(db).filter(u => u.isAdmin).length <= 1;
@@ -1428,20 +1376,7 @@ app.post('/api/admin/user/delete', writeLimiter, requireUser, requireAdmin, ah(a
         return res.status(400).json({ status: 'error', message: 'Account no longer exists or is the last admin.' });
     }
 
-    const inst = instances.get(username);
-    if (inst && inst.child) {
-        inst.stopRequested = true;
-        inst.status = 'stopping';
-        await stopWorker(inst.child);
-        if (instances.get(username) === inst) instances.delete(username);
-    }
-    startingLock.delete(username);
-    crashCounts.delete(username);
-    wipeCounts.delete(username);
-    startedAtMap.delete(username);
-    lastQrCache.delete(username);
-    lastPairingCodeCache.delete(username);
-
+    await stopUserBot(username);
     const sessionDir = path.join(SESSION_BASE, username);
     let dirRemoved = true;
     try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch (e) {
@@ -1465,15 +1400,35 @@ app.post('/api/admin/announcement', writeLimiter, requireUser, requireAdmin, (re
 });
 
 // An account can see where it is signed in and revoke every other session.
+function deviceId(id) {
+    return crypto.createHmac('sha256', effectiveSecret).update('dashboard-device:' + id).digest('hex');
+}
+
+app.delete('/api/sessions/:device', writeLimiter, requireUser, ah(async (req, res) => {
+    const owner = req.session.user;
+    const id = sessionStore.ids().find(key => deviceId(key) === req.params.device);
+    const user = id && sessionStore.read(id)?.user;
+    if (!user || user.username !== owner.username || !currentLogin(user, readDB())) {
+        return res.status(404).json({error:'Session not found.'});
+    }
+    if (id === req.sessionID) return res.status(409).json({error:'Use Sign out for this browser.'});
+    const failure = await new Promise(resolve => sessionStore.destroy(id, resolve));
+    if (failure) return res.status(503).json({error:'Could not sign out this device.'});
+    auditLog.record('user.sessions.revoke', owner.username, {ip:req.ip});
+    res.json({ok:true});
+}));
+
 app.get('/api/sessions', requireUser, ah(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const username = req.session.user.username;
     const list = [];
     for (const id of (sessionStore.ids ? sessionStore.ids() : [])) {
         const sess = sessionStore.read ? sessionStore.read(id) : null;
         const u = sess && sess.user;
-        if (!u || u.username !== username) continue;
+        if (!u || u.username !== username || (u.createdAt || 0) !== req.session.user.createdAt ||
+            (u.passwordVersion || 0) !== (req.session.user.passwordVersion || 0)) continue;
         list.push({
-            id: id.slice(0, 8) + '…',
+            id: deviceId(id),
             current: id === req.sessionID,
             ip: u.ip || null,
             ua: u.ua || null,
@@ -1481,7 +1436,7 @@ app.get('/api/sessions', requireUser, ah(async (req, res) => {
             createdAt: u.createdAt || null
         });
     }
-    list.sort((a, b) => (b.loginAt || 0) - (a.loginAt || 0));
+    list.sort((a, b) => Number(b.current) - Number(a.current) || (b.loginAt || 0) - (a.loginAt || 0));
     res.json({ status: 'ok', sessions: list });
 }));
 
@@ -1492,13 +1447,12 @@ app.post('/api/sessions/revoke-all', requireUser, ah(async (req, res) => {
         if (id === req.sessionID) continue; // keep the current session
         const sess = sessionStore.read ? sessionStore.read(id) : null;
         const u = sess && sess.user;
-        if (!u || u.username !== username) continue;
+        if (!u || u.username !== username || (u.createdAt || 0) !== req.session.user.createdAt ||
+            (u.passwordVersion || 0) !== (req.session.user.passwordVersion || 0)) continue;
         targets.push(id);
     }
-    await new Promise((resolve) => {
-        if (!sessionStore.destroyMany) return resolve();
-        sessionStore.destroyMany(targets, () => resolve());
-    });
+    const failure = await new Promise(resolve => sessionStore.destroyMany(targets, resolve));
+    if (failure) return res.status(503).json({ error: 'Could not revoke all sessions. Try again.' });
     auditLog.record('user.sessions.revoke-all', username, { ip: req.ip, revoked: targets.length });
     res.json({ status: 'ok', revoked: targets.length });
 }));
@@ -1512,14 +1466,9 @@ app.get('/api/admin/config', requireUser, requireAdmin, (req, res) => {
     res.json({ maxInstances: MAX_INSTANCES, groq: getGroqStatus() });
 });
 
-app.get('/api/admin/groq-test', requireUser, requireAdmin, ah(async (req, res) => {
+app.get(['/api/admin/groq-test', '/api/groq-test'], writeLimiter, requireUser, requireAdmin, ah(async (req, res) => {
     const result = await testGroq();
-    res.json({ status: result.ok ? 'success' : 'error', ...result, groq: getGroqStatus() });
-}));
-
-app.get('/api/groq-test', requireUser, ah(async (req, res) => {
-    const result = await testGroq();
-    res.json({ status: result.ok ? 'success' : 'error', ...result, groq: getGroqStatus() });
+    res.json({ ...result, status: result.ok ? 'success' : 'error', groq: getGroqStatus() });
 }));
 app.post('/api/admin/config', writeLimiter, requireUser, requireAdmin, ah(async (req, res) => {
     auditLog.record('admin.config', req.session.user.username, { ip: req.ip, maxInstances: (req.body && req.body.maxInstances) });
@@ -1531,16 +1480,23 @@ app.post('/api/admin/config', writeLimiter, requireUser, requireAdmin, ah(async 
 }));
 
 const ANNOUNCE_PATH = path.join(SESSION_BASE, 'announcement.json');
-function getAnnouncement() {
+function readAnnouncement() {
     try {
         const j = JSON.parse(fs.readFileSync(ANNOUNCE_PATH, 'utf8'));
-        return (typeof j.text === 'string' && j.text.trim()) ? j.text.slice(0, 500) : null;
+        // Older copies did not record their audience and may contain private text.
+        return j.audience === 'all' && j.id && typeof j.text === 'string' ? j : null;
     } catch (e) { return null; }
 }
-function setAnnouncement(text) {
+function getAnnouncement() { return readAnnouncement()?.text || null; }
+function setAnnouncement(text, notificationId = null) {
     const clean = String(text ?? '').trim().slice(0, 500);
     if (!clean) { fs.rmSync(ANNOUNCE_PATH, { force: true }); return null; }
-    fs.writeFileSync(ANNOUNCE_PATH, JSON.stringify({ text: clean, ts: Date.now() }));
+    const tmp = ANNOUNCE_PATH + '.tmp.' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify({
+        audience: 'all', text: clean, ts: Date.now(), notificationId,
+        id: notificationId || '__announcement__' + crypto.randomUUID()
+    }));
+    fs.renameSync(tmp, ANNOUNCE_PATH);
     return clean;
 }
 
@@ -1566,7 +1522,7 @@ app.get('/api/admin/invites', requireUser, requireAdmin, (req, res) => {
             rental_days: e.rentalDays || 30,
             rentalDays: e.rentalDays || 30,
             expires_at: e.expiresAt ? new Date(e.expiresAt).toISOString() : null,
-            claimed_at: usedUp ? new Date(e.createdAt || Date.now()).toISOString() : null,
+            claimed_at: usedUp && e.claimedAt ? new Date(e.claimedAt).toISOString() : null,
             created_at: e.createdAt ? new Date(e.createdAt).toISOString() : null,
             active,
             inviteLink: buildInviteLink(req, code),
@@ -1586,15 +1542,22 @@ function inviteTxFailed(res, err) {
 function handleInviteCreate(req, res) {
     auditLog.record('admin.invite.create', req.session.user.username, { ip: req.ip, maxUses: (req.body || {}).maxUses, expiresInDays: (req.body || {}).expiresInDays, expiresInHours: (req.body || {}).expiresInHours });
     const body = req.body || {};
-    const maxUses = parseInt(body.maxUses, 10);
-    const rentalDaysInput = parseInt(body.rentalDays, 10);
-    const rentalDays = (Number.isFinite(rentalDaysInput) && rentalDaysInput > 0) ? Math.min(rentalDaysInput, 365) : 30;
-    let days = parseInt(body.expiresInDays, 10);
-    const hours = parseInt(body.expiresInHours, 10);
-    if (!Number.isFinite(days) && Number.isFinite(hours) && hours > 0) days = Math.max(1, Math.ceil(hours / 24));
-    if (Number.isFinite(maxUses) && maxUses < 1) {
-        return res.status(400).json({ status: 'error', message: 'Max uses must be at least 1 (or empty for unlimited).', error: 'Max uses must be at least 1 (or empty for unlimited).' });
+    const optionalInt = (value, max) => {
+        if (value == null || value === '') return null;
+        if (typeof value !== 'number' && typeof value !== 'string') return NaN;
+        const n = Number(value);
+        return Number.isInteger(n) && n > 0 && n <= max ? n : NaN;
+    };
+    // Preserve the legacy /create unlimited default and explicit multi-use codes.
+    const maxUses = body.maxUses === undefined && !req.path.toLowerCase().replace(/\/$/, '').endsWith('/create')
+        ? 1 : optionalInt(body.maxUses, 999);
+    const rentalDays = optionalInt(body.rentalDays, 365) ?? 30;
+    const days = optionalInt(body.expiresInDays, 3650);
+    const hours = optionalInt(body.expiresInHours, 3650 * 24);
+    if ([maxUses, rentalDays, days, hours].some(Number.isNaN) || (days && hours)) {
+        return res.status(400).json({ error: 'Use positive whole numbers and specify expiry in either hours or days.' });
     }
+    const lifetimeHours = days ? days * 24 : hours;
     let created = null;
     let createdEntry = null;
     let error = null;
@@ -1604,12 +1567,13 @@ function handleInviteCreate(req, res) {
         const part = (n) => Array.from(crypto.randomBytes(n)).map(b => alphabet[b % alphabet.length]).join('');
         let code;
         do { code = 'INV-' + part(6); } while (invites[code]);
+        const createdAt = Date.now();
         invites[code] = {
-            createdAt: Date.now(),
+            createdAt,
             createdBy: req.session.user.username,
             uses: 0,
-            maxUses: (Number.isFinite(maxUses) && maxUses > 0) ? Math.min(maxUses, 999) : null,
-            expiresAt: (Number.isFinite(days) && days > 0) ? Date.now() + days * 24 * 60 * 60 * 1000 : null,
+            maxUses,
+            expiresAt: lifetimeHours ? createdAt + lifetimeHours * 3600000 : null,
             rentalDays,
             revoked: false
         };
@@ -1619,9 +1583,9 @@ function handleInviteCreate(req, res) {
     createTx.then(() => {
         if (error) return res.status(400).json({ status: 'error', message: error, error });
         if (!created) return res.status(503).json({ status: 'error', message: 'Invite store temporarily unavailable.', error: 'Invite store temporarily unavailable.' });
-        console.log(`[Invites] Created ${created} by ${req.session.user.username}`);
+        console.log(`[Invites] Created invite by ${req.session.user.username}`);
         const url = buildInviteLink(req, created);
-        res.json({ status: 'ok', ok: true, code: created, invite: createdEntry, url, inviteLink: url, expiresInHours: Number.isFinite(hours) ? hours : null, rentalDays: createdEntry.rentalDays || 30 });
+        res.json({ status: 'ok', ok: true, code: created, invite: createdEntry, url, inviteLink: url, expiresInHours: lifetimeHours, rentalDays: createdEntry.rentalDays || 30 });
     }).catch((err) => inviteTxFailed(res, err));
 }
 app.post('/api/admin/invites/create', writeLimiter, requireUser, requireAdmin, handleInviteCreate);
@@ -1659,12 +1623,13 @@ app.post('/api/admin/invites/delete', writeLimiter, requireUser, requireAdmin, (
 
 app.get('/api/status', statusLimiter, requireUser, (req, res) => {
     const username = req.session.user.username;
-    const cached = lastQrCache.get(username);
-    const inst = instances.get(username) || { status: 'stopped', qr: null, qrDataUrl: null, ppUrl: null, errorMsg: null };
+    const active = !rentalExpired(readDB()[username]) && instances.get(username);
+    const inst = active || { status: 'stopped', ppUrl: null, errorMsg: null };
+    const showQr = freshQr(inst);
     res.json({
         status: inst.status,
-        qr: inst.status !== 'stopped' ? (inst.qr || (cached?.qr || null)) : null,
-        qrDataUrl: inst.status !== 'stopped' ? (inst.qrDataUrl || (cached?.qrDataUrl || null)) : null,
+        qr: showQr ? inst.qr : null,
+        qrDataUrl: showQr ? inst.qrDataUrl || null : null,
         ppUrl: inst.ppUrl,
         errorMsg: inst.errorMsg,
         activeCount: instances.size,
@@ -1680,30 +1645,20 @@ registerCompatApi(app, {
     readDB,
     dbTransaction,
     instances,
-    lastQrCache,
     lastPairingCodeCache,
     getMaxInstances: () => MAX_INSTANCES,
     clearPendingRestart,
-    clearStartupWatchdog,
+    replacingWorkers,
     startUserBot,
+    stopUserBot,
     writeLimiter,
     requireUser,
     requireAdmin,
     ah,
     auditLog,
-    adminTarget,
-    startingLock,
-    crashCounts,
-    wipeCounts,
-    startedAtMap,
-    workerSettingsPayload,
-    getAnnouncement,
+    saveUserSettings,
+    readAnnouncement,
     setAnnouncement,
-    inviteTransaction,
-    inviteTxFailed,
-    buildInviteLink,
-    loadInvites,
-    inviteStatus,
     isValidUsername,
     config,
 });
@@ -1715,13 +1670,16 @@ const memUsage = () => ({
 });
 
 function workerMemory() {
-    let rss = 0, heapUsed = 0, reported = 0, cpuPercent = 0;
-    for (const inst of instances.values()) {
-        if (!inst.metrics || Date.now() - inst.metrics.at > 90000) continue;
-        rss += inst.metrics.rss; heapUsed += inst.metrics.heapUsed;
-        cpuPercent += inst.metrics.cpuPercent || 0; reported++;
+    let rss = 0, heapUsed = 0, cpuPercent = 0, reported = 0;
+    for (const { metrics } of instances.values()) {
+        if (!metrics || Date.now() - metrics.at > 90000) continue;
+        reported++;
+        rss += metrics.rss;
+        heapUsed += metrics.heapUsed;
+        cpuPercent += metrics.cpuPercent || 0;
     }
-    return { rss: Math.round(rss), heapUsed: Math.round(heapUsed), cpuPercent: Math.round(cpuPercent * 10) / 10, reported, total: instances.size };
+    return { rss: Math.round(rss), heapUsed: Math.round(heapUsed),
+        cpuPercent: Math.round(cpuPercent * 10) / 10, reported, total: instances.size };
 }
 
 function checkMemoryWarn() {
@@ -1732,46 +1690,29 @@ function checkMemoryWarn() {
     }
 }
 
-function checkRentalExpirations() {
+async function checkRentalExpirations() {
     try {
-        const db = loadDB();
         const now = Date.now();
-        let changed = false;
-        for (const [username, u] of Object.entries(db)) {
-            if (!u.isAdmin && u.rentalExpiresAt && now >= u.rentalExpiresAt) {
-                if (u.running || instances.has(username)) {
-                    console.log(`[Rental] Account ${username} rental has expired. Stopping bot and preserving linked credentials.`);
-                    clearPendingRestart(username);
-                    clearStartupWatchdog(username);
-                    u.running = false;
-                    u.updatedAt = now;
-                    changed = true;
-                    const inst = instances.get(username);
-                    if (inst && inst.child) {
-                        try { inst.child.kill('SIGKILL'); } catch (e) {}
-                        instances.delete(username);
-                    }
-                    startingLock.delete(username);
-                    crashCounts.delete(username);
-                    wipeCounts.delete(username);
-                    startedAtMap.delete(username);
-                    lastQrCache.delete(username);
-                    lastPairingCodeCache.delete(username);
-                    // An expired subscription is not a WhatsApp logout.
-                }
+        const expired = Object.entries(readDB()).filter(([name, row]) =>
+            rentalExpired(row, now) && (row.running || instances.has(name)));
+        if (!expired.length) return;
+        const saved = await dbTransaction(db => {
+            for (const [name] of expired) {
+                if (!rentalExpired(db[name], now) || !db[name].running) continue;
+                db[name].running = false;
+                db[name].updatedAt = now;
             }
-        }
-        if (changed) {
-            dbTransaction((tdb) => {
-                for (const [username, u] of Object.entries(tdb)) {
-                    if (!u.isAdmin && u.rentalExpiresAt && now >= u.rentalExpiresAt && u.running) {
-                        u.running = false;
-                        u.updatedAt = now;
-                    }
-                }
-            });
-        }
-    } catch (e) {}
+        });
+        if (!saved) console.error('[Rental] Could not persist expired worker state.');
+        // Recheck the latest row so a concurrent renewal cannot stop a paid account.
+        const current = readDB();
+        await Promise.all(expired.map(async ([name]) => {
+            if (!rentalExpired(current[name], now)) return;
+            await stopUserBot(name);
+        }));
+    } catch (err) {
+        console.error('[Rental] Could not finish expiration sweep:', err.message);
+    }
 }
 
 // Liveness: the process is up. Never touches the DB — a liveness probe that
@@ -1787,20 +1728,15 @@ app.get('/readyz', (req, res) => {
     const checks = {};
     let ok = true;
     try {
-        fs.accessSync(path.join(SESSION_BASE, 'users.json'), fs.constants.R_OK);
+        readDB(); // Includes JSON validation. The DB is initialized before listen().
         checks.db = 'ok';
     } catch {
-        // The file may not exist on a fresh install — the dir must still work.
-        try {
-            fs.accessSync(SESSION_BASE, fs.constants.W_OK);
-            checks.db = 'ok (new)';
-        } catch {
-            checks.db = 'unavailable';
-            ok = false;
-        }
+        checks.db = 'unavailable';
+        ok = false;
     }
     try {
-        fs.accessSync(SESSION_BASE, fs.constants.W_OK);
+        fs.accessSync(SESSION_BASE, fs.constants.W_OK | fs.constants.X_OK);
+        fs.accessSync(sessionStore.dir, fs.constants.W_OK | fs.constants.X_OK);
         checks.sessionDir = 'ok';
     } catch {
         checks.sessionDir = 'unavailable';
@@ -1813,12 +1749,20 @@ app.get('/readyz', (req, res) => {
 app.get('/api/admin/performance', requireUser, requireAdmin, (req, res) => {
     const manager = memUsage();
     const workers = workerMemory();
-    res.json({ manager, workers, totalRssMb: manager.rss + workers.rss });
+    const commands = { received: 0, processed: 0, failed: 0, acknowledged: 0, submitted: 0, rejected: 0 };
+    for (const inst of instances.values()) {
+        for (const key of Object.keys(commands)) commands[key] += inst.activity?.[key] || 0;
+    }
+    res.json({ manager, workers, commands, totalRssMb: manager.rss + workers.rss });
 });
 
 app.get('/health', (req, res) => {
     checkMemoryWarn();
-    const authed = req.session?.user;
+    let authed = req.session?.user;
+    if (authed) {
+        try { if (!currentLogin(authed, readDB())) authed = null; }
+        catch { authed = null; }
+    }
     res.json({
         status: 'ok',
         uptime: process.uptime(),
@@ -1826,19 +1770,18 @@ app.get('/health', (req, res) => {
         maxBots: MAX_INSTANCES,
         memory: memUsage(),
 
-        groq: getGroqStatus(),
+        groq: { configured: getGroqStatus().configured },
         // Keep-alive telemetry: a background job with no visible signal is
         // indistinguishable from one that silently died.
         keepAlive: keepAliveState ? {
             enabled: keepAliveState.enabled,
             platform: keepAliveState.platform,
-            target: keepAliveState.target,
             intervalMin: keepAliveState.intervalMin,
             pings: keepAliveState.pings,
             failures: keepAliveState.failures,
             lastPingAt: keepAliveState.lastPingAt,
             lastStatus: keepAliveState.lastStatus,
-            lastError: keepAliveState.lastError
+            lastPingFailed: !!keepAliveState.lastError
         } : { enabled: false },
         bots: authed ? Array.from(instances.entries()).filter(([name]) => name === authed.username).map(([name, inst]) => ({
             username: name,
@@ -1861,13 +1804,20 @@ app.use((req, res, next) => {
 
 app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
-    console.error('[Manager] Express Error:', err);
+    console.error('[Manager] Express Error:', err.type || err.code || err.name);
     // Honor body-parser/Express client errors (malformed JSON = 400, payload
     // too large = 413) instead of masking every one as a 500.
+    if (err.message === 'DB_UNAVAILABLE') return res.status(503).json({ status: 'error', message: 'Service temporarily unavailable.' });
     const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
     res.status(status).json({
         status: 'error',
-        message: status === 500 ? 'Internal server error.' : status === 413 ? 'Request too large.' : 'Bad request.'
+        message: ({
+            403: 'Access denied.',
+            404: 'Account not found.',
+            413: 'Request too large.',
+            429: 'Please wait before retrying.',
+            503: 'Service temporarily unavailable. Try again.'
+        })[status] || (status >= 500 ? 'Internal server error.' : 'Bad request.')
     });
 });
 
@@ -1884,8 +1834,7 @@ function cleanup() {
     shuttingDown = true;
     console.log('[Manager] Shutting down...');
     if (keepAliveTimer) clearInterval(keepAliveTimer);
-    pendingRestarts.forEach(tid => clearTimeout(tid));
-    pendingRestarts.clear();
+    recovery.close();
     startupWatchdogs.forEach(tid => clearTimeout(tid));
     startupWatchdogs.clear();
     // Graceful first: the worker flushes its recovery cache on SIGTERM, so a
@@ -1959,7 +1908,7 @@ app.listen(port, () => {
         checkMemoryWarn();
     }, 10 * 60 * 1000);
 
-    checkRentalExpirations();
+    void checkRentalExpirations();
     const rentalTimer = setInterval(checkRentalExpirations, 60 * 1000);
     if (rentalTimer.unref) rentalTimer.unref();
 
@@ -1992,37 +1941,7 @@ app.listen(port, () => {
     // and other installations.
     require('./lib/worker-cleanup')({ script: path.join(__dirname, 'bot_worker.js'), sessionBase: SESSION_BASE });
 
-    let db;
-    try { db = loadDB(); }
-    catch (err) {
-        // Fail soft: a corrupt/locked DB must not throw out of the listen
-        // callback (uncaughtException tears the process down and the service
-        // crash-loops instead of serving its error page / /health).
-        console.error('[Manager] DB unreadable at boot — skipping auto-start:', err.message);
-        return;
-    }
-    const runningUsers = Object.keys(db).filter(u => db[u].running);
-    runningUsers.forEach((username, i) => {
-        setTimeout(async () => {
-            if (shuttingDown) return;
-            try { if (!readDB()[username]?.running) return; }
-            catch (err) { console.error('[Manager] DB unavailable during boot start:', err.message); return; }
-            // More users marked running than MAX_INSTANCES — clear the flag for
-            // the ones we can't start instead of stranding them as "running"
-            // forever (they'd never restart on crash and only recover on reboot)
-            if (instances.size >= MAX_INSTANCES) {
-                console.log(`[Manager] Instance limit (${MAX_INSTANCES}) reached at boot — marking ${username} stopped. Start manually when slots free up.`);
-                dbTransaction((db) => { if (db[username]) db[username].running = false; });
-                return;
-            }
-            console.log(`[Manager] Auto-starting bot for: ${username}`);
-            try { await startUserBot(username, false); }
-            catch (err) {
-                console.error(`[Manager] Auto-start of ${username} failed:`, err.message);
-                dbTransaction((db) => { if (db[username]) db[username].running = false; });
-            }
-        }, i * 5000); // stagger 5s apart to avoid network contention
-    });
+    recovery.boot();
 });
 
 

@@ -36,11 +36,6 @@ function request(method, url, { headers = {}, body } = {}) {
     });
 }
 
-function field(html, name) {
-    const m = html.match(new RegExp(`name="${name}"[^>]*value="([^"]*)"`));
-    return m ? m[1] : '';
-}
-
 // Cookie jar good enough for the test (single cookie: connect.sid)
 function jar(res) {
     const raw = res.headers['set-cookie'] || [];
