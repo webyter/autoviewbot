@@ -2,14 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f4f8f5">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f8f7">
   <link rel="icon" type="image/svg+xml" href="/brand.svg">
   <title>Administration — Autoviewer</title>
-  <link rel="stylesheet" href="/styles.css?v=11">
+  <script src="/theme.js?v=1"></script>
+  <link rel="stylesheet" href="/styles.css?v=12">
   <script src="/session-api.js?v=5" defer></script>
-  <script src="/admin.js?v=11" defer></script>
-  <script src="/password-toggle.js?v=1" defer></script>
+  <script src="/admin.js?v=12" defer></script>
+  <script src="/no-zoom.js?v=2" defer></script>
 </head>
 <body>
   <header class="dashboard-header admin-header">
@@ -18,6 +19,10 @@
       <span>Autoviewer</span>
     </a>
     <div class="header-actions">
+      <button id="theme-toggle" class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">
+        <svg class="icon-svg icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        <svg class="icon-svg icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
       <a class="button button-outline" href="/">Dashboard</a>
       <button id="admin-signout" class="signout-button" type="button">Sign out</button>
     </div>
@@ -28,7 +33,7 @@
       <div>
         <p class="eyebrow">Workspace Admin</p>
         <h1>Administration<span class="heading-period">.</span></h1>
-        <p class="section-intro">Manage members, invite access, and control linked WhatsApp bots across the workspace.</p>
+        <p class="section-intro">Manage members, invite access, audit events, and workspace limits.</p>
       </div>
       <button id="refresh-users" class="button button-outline" type="button">Refresh users</button>
     </div>
@@ -37,8 +42,10 @@
       <a href="#members">Accounts and bots</a>
       <a href="#invites">Invites</a>
       <a href="#notifications">Notifications</a>
+      <a href="#audit">Audit log</a>
       <a href="#configuration">Settings</a>
     </nav>
+
     <section class="admin-stats" aria-label="Workspace overview">
       <article class="admin-stat"><span>Members</span><strong id="member-count">—</strong></article>
       <article class="admin-stat"><span>Bots enabled</span><strong id="worker-count">—</strong></article>
@@ -51,9 +58,29 @@
       <article class="admin-stat"><span>Server ACKs / replies</span><strong id="resource-acks">—</strong></article>
     </section>
 
+    <section id="members" aria-labelledby="members-heading">
+      <div class="section-heading admin-users-heading">
+        <div><p class="eyebrow">Members</p><h2 id="members-heading">Accounts and bots</h2></div>
+      </div>
+      <div class="admin-toolbar">
+        <label class="sr-only" for="user-search">Search accounts</label>
+        <input id="user-search" class="text-input admin-search" type="search" placeholder="Search by username or name">
+        <select class="text-input admin-search" id="account-filter" aria-label="Filter accounts">
+          <option value="all">All accounts</option>
+          <option value="renewalDue">Expiring within 7 days</option>
+          <option value="rentalExpired">Expired</option>
+          <option value="suspended">Suspended</option>
+        </select>
+      </div>
+      <p id="admin-error" class="admin-error" role="alert" hidden></p>
+      <div id="admin-users" class="admin-users" aria-live="polite">
+        <div class="skeleton" aria-hidden="true"><i></i><i></i><i></i><i></i></div><span role="status">Loading accounts…</span>
+      </div>
+    </section>
+
     <section id="invites" class="settings-card admin-invites" aria-labelledby="invite-heading">
       <div class="settings-card-heading">
-        <span class="settings-icon green" aria-hidden="true"><svg class="icon-svg" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
+        <span class="settings-icon" aria-hidden="true"><svg class="icon-svg" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
         <div><h2 id="invite-heading">Invite a member</h2><p>Create a single-use registration link for a new account.</p></div>
       </div>
       <div class="admin-invite-controls">
@@ -133,24 +160,46 @@
       </div>
     </section>
 
+    <section id="audit" class="settings-card" aria-labelledby="audit-heading">
+      <div class="settings-card-heading">
+        <span class="settings-icon" aria-hidden="true">
+          <svg class="icon-svg" viewBox="0 0 24 24"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
+        </span>
+        <div>
+          <h2 id="audit-heading">Audit log</h2>
+          <p>Recent administrative and account security events (secrets are automatically redacted).</p>
+        </div>
+      </div>
+      <div class="audit-toolbar">
+        <label class="sr-only" for="audit-limit">Number of entries</label>
+        <select id="audit-limit" class="text-input">
+          <option value="25">Last 25</option>
+          <option value="50" selected>Last 50</option>
+          <option value="100">Last 100</option>
+        </select>
+        <button id="refresh-audit" class="button button-outline button-sm" type="button">Refresh log</button>
+      </div>
+      <div id="audit-list" class="audit-list" aria-live="polite"></div>
+    </section>
+
     <section id="configuration" class="settings-card admin-contact-card" aria-labelledby="contact-heading">
       <div class="settings-card-heading">
-        <span class="settings-icon green" aria-hidden="true">
+        <span class="settings-icon" aria-hidden="true">
           <svg class="icon-svg" viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
         </span>
         <div>
-          <h2 id="contact-heading">WhatsApp contact</h2>
-          <p>Set your WhatsApp phone number so visitors on the login and register pages can contact you for invites and support.</p>
+          <h2 id="contact-heading">System settings</h2>
+          <p>Configure admin contact, Groq API credentials, and concurrent bot capacity.</p>
         </div>
       </div>
       <form id="admin-contact-form" class="admin-contact-form">
         <div class="admin-field-group">
           <label class="admin-field-label" for="admin-whatsapp">Admin WhatsApp number (with country code)</label>
           <div class="admin-contact-input-wrap">
-            <input id="admin-whatsapp" class="text-input" type="tel" autocomplete="tel" placeholder="e.g. 233502289002 or 1234567890">
+            <input id="admin-whatsapp" class="text-input" type="tel" autocomplete="tel" placeholder="e.g. 233201234567 or 15550100000">
             <button id="save-admin-whatsapp" class="button button-primary" type="button">Save number</button>
           </div>
-          <span class="row-hint">Digits only with country code (e.g. 233502289002). This generates direct WhatsApp chat links for guests.</span>
+          <span class="row-hint">Digits only with country code (e.g. 233201234567). Generates direct WhatsApp chat links for guests.</span>
         </div>
         <div class="admin-field-group">
           <label class="admin-field-label" for="admin-groq">Server Groq API Key</label>
@@ -164,23 +213,15 @@
             <span class="row-hint" id="groq-test-result" role="status">Tests the saved key with a short sample prompt.</span>
           </div>
         </div>
+        <div class="admin-field-group">
+          <label class="admin-field-label" for="admin-max-instances">Max concurrent bots (1–50)</label>
+          <div class="admin-contact-input-wrap">
+            <input id="admin-max-instances" class="text-input" type="number" min="1" max="50" value="5">
+            <button id="save-admin-max-instances" class="button button-primary" type="button">Save limit</button>
+          </div>
+          <span class="row-hint">Limits how many WhatsApp worker processes can run simultaneously. Lower this on 512 MB hosts.</span>
+        </div>
       </form>
-    </section>
-
-    <section id="members" aria-labelledby="members-heading">
-      <div class="section-heading admin-users-heading">
-        <div><p class="eyebrow">Members</p><h2 id="members-heading">Accounts and bots</h2></div>
-      </div>
-      <label class="sr-only" for="user-search">Search accounts</label>
-      <input id="user-search" class="text-input admin-search" type="search" placeholder="Search by username or name">
-      <select class="text-input admin-search" id="account-filter" aria-label="Filter accounts">
-        <option value="all">All accounts</option><option value="renewalDue">Expiring within 7 days</option>
-        <option value="rentalExpired">Expired</option><option value="suspended">Suspended</option>
-      </select>
-      <p id="admin-error" class="admin-error" role="alert" hidden></p>
-      <div id="admin-users" class="admin-users" aria-live="polite">
-        <div class="skeleton" aria-hidden="true"><i></i><i></i><i></i><i></i></div><span role="status">Loading accounts…</span>
-      </div>
     </section>
   </main>
 

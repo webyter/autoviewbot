@@ -10,12 +10,24 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 
-const PORT = 3999;
-const BASE = `http://127.0.0.1:${PORT}`;
+let PORT = 3999;
+let BASE = `http://127.0.0.1:${PORT}`;
 const ROOT = path.join(__dirname, '..');
+
+function freePort() {
+    return new Promise((resolve, reject) => {
+        const s = net.createServer();
+        s.once('error', reject);
+        s.listen(0, '127.0.0.1', () => {
+            const { port } = s.address();
+            s.close(() => resolve(port));
+        });
+    });
+}
 
 let passed = 0, failed = 0;
 function check(name, cond, extra) {
@@ -62,9 +74,20 @@ async function waitUp() {
 }
 
 async function main() {
+    PORT = await freePort();
+    BASE = `http://127.0.0.1:${PORT}`;
     const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'av-smoke-'));
     const child = spawn(process.execPath, [path.join(ROOT, 'autoviewer.js')], {
-        env: { ...process.env, PORT: String(PORT), SESSION_DIR: sessionDir, NODE_ENV: '', INVITE_CODE: '' },
+        env: {
+            ...process.env,
+            PORT: String(PORT),
+            SESSION_DIR: sessionDir,
+            NODE_ENV: '',
+            COOKIE_SECURE: 'false',
+            ADMIN_USERNAMES: '',
+            INVITE_CODE: '',
+            CONFIG_ENV_FILES: path.join(sessionDir, 'missing.env')
+        },
         stdio: ['ignore', 'pipe', 'pipe']
     });
     child.stderr.on('data', () => {}); // keep logs out of the way

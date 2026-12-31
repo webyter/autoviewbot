@@ -40,7 +40,7 @@ services:
       - key: INVITE_CODE
         sync: false
       - key: ADMIN_CONTACT
-        value: "233531556024"
+        sync: false
 
 # NOTE: Render Free has an EPHEMERAL filesystem. The WhatsApp session
 # and the user database are lost on every spin-down/restart/redeploy —

@@ -82,7 +82,7 @@ window.sessionApi = (() => {
             ({ response, data } = await send(next.token));
         }
         if (!response.ok) throw errorFor(response, data);
-        if (authRoute && write) reset();
+        if ((authRoute || path === '/api/account/password') && write) reset();
         return data;
     }
     return { api, reset, isAuthenticated: async () => (await getToken()).authenticated === true };

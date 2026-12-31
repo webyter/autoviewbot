@@ -10,10 +10,8 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=8080
-# The dashboard is served over plain HTTP inside the container; terminate TLS
-# at the reverse proxy and keep the cookie usable (set COOKIE_SECURE=true when
-# the proxy forwards HTTPS and you want the secure cookie).
-ENV COOKIE_SECURE=false
+# Behind a TLS-terminating reverse proxy, NODE_ENV=production defaults to secure
+# session cookies. Override COOKIE_SECURE=false only for plain HTTP local tests.
 ENV TRUST_PROXY=1
 
 # Reproducible installs from the lockfile.

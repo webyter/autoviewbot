@@ -139,8 +139,9 @@ elif command -v pm2 >/dev/null 2>&1 && pm2 jlist 2>/dev/null | grep -q '"name":"
   else
     caution "autoviewer is $pm2_status under PM2"
   fi
-  if systemctl is-enabled pm2-ubuntu.service >/dev/null 2>&1; then
-    pass "PM2 startup enabled on boot (pm2-ubuntu.service)"
+  pm2_unit="pm2-$(id -un).service"
+  if systemctl is-enabled "$pm2_unit" >/dev/null 2>&1; then
+    pass "PM2 startup enabled on boot ($pm2_unit)"
   else
     caution "PM2 startup not enabled — run: pm2 startup"
   fi

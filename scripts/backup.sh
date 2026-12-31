@@ -43,19 +43,36 @@ case "$DEST_REAL/" in
 esac
 # umask protects newly created directories. Existing destinations may be shared.
 mkdir -p -- "$DEST_REAL"
-# Copy the entire session tree: sender keys, pre-keys, administrator settings,
-# login sessions, and future key types must survive a backup/restore too.
-cp -a "$SESSION_SOURCE" "$tmp/session"
-# A restored installation must acquire its own live-process lock.
-rm -f "$tmp/session/autoviewer.lock" "$tmp/session/autoviewer.lock.guard"
+# Snapshot the entire session tree while excluding transient temp/lock files
+# that change during live writes.
+mkdir -p "$tmp/session"
+tar -C "$SESSION_SOURCE" \
+  --exclude='./autoviewer.lock' \
+  --exclude='./autoviewer.lock.guard' \
+  --exclude='*.tmp.*' \
+  --exclude='*.tmp-*' \
+  --ignore-failed-read \
+  --warning=no-file-changed \
+  -cf - . | tar -C "$tmp/session" -xf -
 
 # Publish completed archives only. A second backup in the same second must
 # never overwrite a previous archive or leave a partial file under its name.
 partial="$(mktemp "$DEST_REAL/.autoviewer-$STAMP.XXXXXXXX")"
 OUT="$DEST_REAL/autoviewer-$STAMP-${partial##*.}.tar.gz"
-tar -czf "$partial" -C "$tmp" .
+tar -czf "$partial" --force-local -C "$tmp" .
 mv -- "$partial" "$OUT"
 partial=''
+
+# Optional retention pruning (default: keep last 14 backups; set KEEP_BACKUPS=0 to disable).
+KEEP_BACKUPS="${KEEP_BACKUPS:-14}"
+if [[ "$KEEP_BACKUPS" =~ ^[1-9][0-9]*$ ]]; then
+  mapfile -t archives < <(find "$DEST_REAL" -maxdepth 1 -type f -name 'autoviewer-*.tar.gz' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk '{ $1=""; sub(/^ /, ""); print }')
+  if (( ${#archives[@]} > KEEP_BACKUPS )); then
+    for old in "${archives[@]:KEEP_BACKUPS}"; do
+      rm -f -- "$old"
+    done
+  fi
+fi
 
 echo "Backup written: $OUT"
 echo "Size: $(du -h "$OUT" | cut -f1)"

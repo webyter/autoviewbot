@@ -2,27 +2,36 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f4f8f5">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f8f7">
   <meta name="description" content="Autoviewer — manage and automate your WhatsApp workspace.">
   <link rel="icon" type="image/svg+xml" href="/brand.svg">
   <title>Autoviewer — WhatsApp Workspace</title>
-  <link rel="stylesheet" href="/styles.css?v=11">
+  <script src="/theme.js?v=1"></script>
+  <link rel="stylesheet" href="/styles.css?v=12">
   <script src="/session-api.js?v=5" defer></script>
-  <script src="/app.js?v=11" defer></script>
+  <script src="/app.js?v=12" defer></script>
   <script src="/password-toggle.js?v=1" defer></script>
+  <script src="/no-zoom.js?v=2" defer></script>
 </head>
 <body>
-  <div id="loading" class="loading" role="status"><div class="skeleton" aria-hidden="true"><i></i><i></i><i></i><i></i></div><span id="auth-status">Loading your workspace…</span>
+  <div id="loading" class="loading" role="status">
+    <div class="skeleton" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    <span id="auth-status">Loading your workspace…</span>
     <button class="button button-primary" type="button" id="retry-auth" hidden>Try again</button>
   </div>
+
   <main id="login" class="auth-screen" hidden>
+    <button class="theme-toggle auth-theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">
+      <svg class="icon-svg icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      <svg class="icon-svg icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+    </button>
     <div class="auth-card">
       <a class="brand brand-auth" href="/" aria-label="Autoviewer home">
         <img class="brand-mark" src="/brand.svg" alt="" aria-hidden="true">
         <span>Autoviewer</span>
       </a>
-      <span class="auth-kicker"><span></span> YOUR WHATSAPP WORKSPACE</span>
+      <span class="auth-kicker">Your WhatsApp Workspace</span>
       <h1>Welcome back</h1>
       <p class="auth-copy">Sign in to manage your WhatsApp automations.</p>
 
@@ -52,6 +61,10 @@
       </a>
       <div class="header-actions">
         <span id="status" class="status-chip" data-state="unknown" role="status" aria-live="polite" aria-atomic="true"><span class="status-dot"></span><span id="status-label">Checking</span></span>
+        <button id="theme-toggle" class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">
+          <svg class="icon-svg icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg class="icon-svg icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
         <a id="admin-nav" class="header-link" href="/admin" hidden>Admin</a>
         <button id="signout" class="header-link" type="button">Sign out</button>
       </div>
@@ -62,6 +75,7 @@
       <p id="workspace-load-message">Loading your settings…</p>
       <button id="retry-workspace" type="button" class="button button-outline" hidden>Try again</button>
     </div>
+
     <main id="workspace" class="shell" hidden>
       <nav class="workspace-nav" aria-label="Dashboard">
         <a href="#connection-section"><svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5h14v14H5z M9 10v2 M15 10v2 M9 15h6 M12 2v3"/></svg>Bot</a>
@@ -71,6 +85,7 @@
         <a href="#access-section"><svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3"/></svg>Access</a>
         <a href="#account-section"><svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a4 4 0 1 0 .01 0 M4 21a8 8 0 0 1 16 0"/></svg>Account</a>
       </nav>
+
       <section class="block connection-block" id="connection-section">
         <div id="rental-banner" class="rental-banner" hidden role="status">
           <span id="rental-icon" class="rental-icon" aria-hidden="true">
@@ -141,6 +156,19 @@
             </span>
           </div>
         </div>
+
+        <div class="row row-presence identity-row">
+          <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg></span>
+          <span class="row-text">
+            <label class="row-label" for="browserMode">Device Identity</label>
+            <span class="row-hint">Android Companion enables view-once delivery on compatible personal Android accounts. Use Web (Chrome) if pairing fails with code 516/401 (common on iPhone or Business). Applies after unlinking and re-pairing.</span>
+          </span>
+          <select id="browserMode" class="text-input row-select" aria-label="Companion device identity">
+            <option value="android">Android (View-Once)</option>
+            <option value="web">Web (Chrome)</option>
+          </select>
+        </div>
+
         <section id="worker-activity" class="worker-activity" aria-labelledby="activity-title" hidden>
           <div class="activity-heading">
             <h2 id="activity-title">Worker activity</h2>
@@ -293,8 +321,12 @@
           </div>
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4 8 20M16 4l-2 16M4 9h16M3 15h16"/></svg></span>
-            <span class="row-text"><label class="row-label" for="commandPrefix">Command Prefix</label><span class="row-hint">1–3 punctuation marks (e.g. <code>.</code> or <code>!</code>)</span></span>
-            <input id="commandPrefix" class="text-input row-input" type="text" maxlength="3" autocomplete="off" value=".">
+            <span class="row-text">
+              <label class="row-label" for="commandPrefix">Command Prefix</label>
+              <span class="row-hint">1–3 punctuation marks (e.g. <code>.</code> or <code>!</code>)</span>
+              <span id="prefix-error" class="field-error" role="alert" hidden></span>
+            </span>
+            <input id="commandPrefix" aria-describedby="prefix-error" class="text-input row-input" type="text" maxlength="3" autocomplete="off" value=".">
           </div>
           <div class="row row-stack">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z"/></svg></span>
@@ -317,9 +349,47 @@
         </div>
       </section>
 
+      <section class="block full-span" id="lists-section">
+        <details id="lists-panel">
+          <summary class="disclosure-summary">Contacts &amp; access lists</summary>
+          <p class="block-intro">Manage phone numbers (8–15 digits, country code included, comma or newline separated).</p>
+          <div class="lists-grid">
+            <div class="list-editor">
+              <div class="list-editor-head">
+                <label class="row-label" for="list-allow">Allowlist (Auto-Reply)</label>
+                <span id="list-allow-count" class="list-count">0</span>
+              </div>
+              <span class="row-hint">Leave empty to reply to everyone not blocked.</span>
+              <textarea id="list-allow" class="text-input text-area" rows="3" placeholder="e.g. 233201234567"></textarea>
+              <button type="button" class="button button-outline button-sm" data-list-save="allow">Save allowlist</button>
+            </div>
+            <div class="list-editor">
+              <div class="list-editor-head">
+                <label class="row-label" for="list-block">Blocklist (Auto-Reply)</label>
+                <span id="list-block-count" class="list-count">0</span>
+              </div>
+              <span class="row-hint">Always overrides the allowlist.</span>
+              <textarea id="list-block" class="text-input text-area" rows="3" placeholder="e.g. 233209876543"></textarea>
+              <button type="button" class="button button-outline button-sm" data-list-save="block">Save blocklist</button>
+            </div>
+            <div class="list-editor">
+              <div class="list-editor-head">
+                <label class="row-label" for="list-admins">Bot Admins</label>
+                <span id="list-admins-count" class="list-count">0</span>
+              </div>
+              <span class="row-hint">Trusted numbers allowed in Private mode and exempt from anti-call.</span>
+              <textarea id="list-admins" class="text-input text-area" rows="3" placeholder="e.g. 233201112223"></textarea>
+              <button type="button" class="button button-outline button-sm" data-list-save="admins">Save admins</button>
+            </div>
+          </div>
+          <p id="lists-result" class="row-hint" role="status"></p>
+        </details>
+      </section>
+
       <section id="account-section" class="block account-panel">
         <h2 class="block-title">My account</h2>
-        <div class="identity"><span id="profile-initial" aria-hidden="true"></span>
+        <div class="identity">
+          <span id="profile-initial" aria-hidden="true"></span>
           <div><strong id="profile-name"></strong><span id="profile-user"></span></div>
         </div>
         <dl class="account-info">
@@ -336,6 +406,7 @@
           <span id="profile-result" role="status"></span>
         </form>
       </section>
+
       <section class="block account-panel" id="security-section">
         <h2 class="block-title">Change password</h2>
         <p class="block-intro">Other browsers will be signed out. Your WhatsApp link stays active.</p>
@@ -350,6 +421,22 @@
           <button class="button button-primary" id="change-password">Change password</button>
           <span id="password-result" role="status"></span>
         </form>
+      </section>
+
+      <section class="block full-span" id="backup-section">
+        <details id="backup-panel">
+          <summary class="disclosure-summary">Settings backup &amp; restore</summary>
+          <p class="block-intro">Export your non-secret workspace settings as JSON, or restore from an earlier backup. Passwords, API keys, and WhatsApp links are never included.</p>
+          <div class="backup-controls">
+            <button type="button" class="button button-outline" id="export-backup">Export settings JSON</button>
+            <div class="backup-import-wrap">
+              <label class="sr-only" for="import-backup-file">Choose backup JSON file</label>
+              <input id="import-backup-file" type="file" accept="application/json,.json">
+              <button type="button" class="button button-primary" id="import-backup-btn">Import settings</button>
+            </div>
+          </div>
+          <p id="backup-result" role="status"></p>
+        </details>
       </section>
 
       <section class="block full-span" id="devices-section">
@@ -385,8 +472,10 @@
         <dialog class="modal-card" id="unlink-dialog" aria-labelledby="unlink-title">
           <h2 id="unlink-title">Unlink WhatsApp?</h2>
           <p class="modal-copy">This stops the bot and deletes its local credentials and recovery cache. To reconnect, you’ll need to link your phone again.</p>
-          <div class="modal-actions"><button id="keep-link" class="button button-outline" type="button">Keep link</button>
-            <button id="confirm-unlink" class="button button-danger" type="button">Unlink WhatsApp</button></div>
+          <div class="modal-actions">
+            <button id="keep-link" class="button button-outline" type="button">Keep link</button>
+            <button id="confirm-unlink" class="button button-danger" type="button">Unlink WhatsApp</button>
+          </div>
         </dialog>
       </section>
 

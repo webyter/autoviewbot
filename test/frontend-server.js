@@ -250,6 +250,13 @@ module.exports = async function checkServer(browser) {
     assert.equal(await admin.locator('#admin-users .admin-user-card').count(),1);
     await account.getByText('Restore access').click();
     await admin.waitForSelector('#admin-users .admin-empty');
+    await admin.click('#theme-toggle');
+    assert.equal(await admin.evaluate(() => document.documentElement.dataset.theme), 'dark');
+    await admin.click('#theme-toggle');
+    assert.equal(await admin.evaluate(() => document.documentElement.dataset.theme), 'light');
+    await admin.click('#refresh-audit');
+    await admin.waitForSelector('#audit-list .audit-row');
+    assert.equal(await admin.inputValue('#admin-max-instances'), '5');
     await admin.click('#admin-signout');
     await admin.waitForSelector('#login');
     assert.deepEqual(errors, []);

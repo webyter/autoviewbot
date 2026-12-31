@@ -10,7 +10,8 @@ const create = require('../lib/status-content');
         return { creds:b.initAuthCreds(), keys:{
             get:async(type,ids)=>Object.fromEntries(ids.map(id=>[id,data[type]?.[id]])),
             set:async patch=>{for(const [type,entries] of Object.entries(patch))Object.assign(data[type] ||= {}, entries);},
-            transaction:async fn=>fn()
+            transaction:async fn=>fn(),
+            transactWith:async(_scope,fn)=>fn()
         } };
     };
     const sender = makeLibSignalRepository(auth(),logger);

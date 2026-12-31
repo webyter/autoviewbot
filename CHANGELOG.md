@@ -4,6 +4,40 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0]
+
+### Added
+- **Refined Emerald & Slate UI with Dark Mode** — redesigned dashboard, admin
+  console, sign-in, and registration pages with a CSP-safe Light/Dark theme
+  toggle (`public/theme.js`) and zero inline styles or scripts.
+- **Device Identity switcher** — per-account `Android Companion (View-Once)`
+  default (`browserMode: 'android'`) with `Web · Chrome (iPhone / Business)`
+  fallback in the dashboard and `WA_BROWSER_MODE` env override.
+- **Contacts & Access Lists UI** — manage auto-reply Allowlist, Blocklist, and
+  Bot Admins directly in the dashboard (`POST /settings/update-lists`).
+- **Settings Backup & Restore UI** — added non-secret `GET /api/backup/export`
+  alongside `POST /api/backup/import` with dashboard export/import controls.
+- **Admin Audit Log & Max Bots UI** — wired the `/api/admin/audit` viewer and
+  `/api/admin/config` concurrent-bot limit control into the Admin console.
+
+### Changed
+- **Modular architecture** — decomposed `autoviewer.js` into `lib/server/*`
+  (`security`, `worker-manager`, `routes-auth`, `routes-settings`,
+  `routes-admin`, `routes-health`) and `bot_worker.js` into `lib/worker/*`
+  (`socket-config`, `message-utils`, `anti-viewonce`, `anti-delete`,
+  `status-handler`, `antilink`, `ai-handler`).
+- Upgraded `baileys` to `7.3.1` (resolving status reaction `479` errors and
+  using native paginated offline catch-up), `ws` to `8.23.4`, and `axios` to
+  `1.23.0` (0 `npm audit` vulnerabilities).
+- Removed stale `artifacts/*.json` audit files and scrubbed hardcoded test
+  phone numbers.
+
+### Fixed
+- Fixed `public/admin.js` error fallback selector (`#user-list` → `#admin-users`).
+- Fixed `test/status-crypto.js` mock `keys` for `baileys@7.3.1` (`transactWith`).
+- Added clear `516`/`401` Android pairing hints advising iPhone/Business
+  accounts to switch Device Identity to `Web (Chrome)`.
+
 ## [1.1.0]
 
 ### Added

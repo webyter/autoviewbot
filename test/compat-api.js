@@ -3,13 +3,25 @@
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
-const PORT = 39922;
-const BASE = `http://127.0.0.1:${PORT}`;
+let PORT = 39922;
+let BASE = `http://127.0.0.1:${PORT}`;
 const ROOT = path.join(__dirname, '..');
+
+function freePort() {
+    return new Promise((resolve, reject) => {
+        const s = net.createServer();
+        s.once('error', reject);
+        s.listen(0, '127.0.0.1', () => {
+            const { port } = s.address();
+            s.close(() => resolve(port));
+        });
+    });
+}
 
 let passed = 0;
 let failed = 0;
@@ -62,6 +74,8 @@ function csrf(res) {
 (async () => {
     console.log('\nv2 SPA compat API bridge (lib/compat-api.js)');
 
+    PORT = await freePort();
+    BASE = `http://127.0.0.1:${PORT}`;
     const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'av-compat-'));
     const legacy = path.join(sessionDir, 'sessions');
     fs.mkdirSync(legacy);
@@ -70,7 +84,7 @@ function csrf(res) {
     fs.writeFileSync(path.join(legacy, 'session-device.json'), '{"key":"whatsapp"}');
     fs.writeFileSync(path.join(sessionDir, 'announcement.json'), JSON.stringify({ text: 'old private copy', ts: Date.now() }));
     const child = spawn(process.execPath, [path.join(ROOT, 'autoviewer.js')], {
-        env: { ...process.env, PORT: String(PORT), SESSION_DIR: sessionDir, NODE_ENV: 'development', DOTENV_QUIET: 'true', AV_NO_AUTOSTART: '1', GROQ_API_KEY: '', ADMIN_USERNAMES: '', INVITE_CODE: 'TEST', COOKIE_SECURE: 'false' },
+        env: { ...process.env, PORT: String(PORT), SESSION_DIR: sessionDir, NODE_ENV: 'development', DOTENV_QUIET: 'true', AV_NO_AUTOSTART: '1', GROQ_API_KEY: '', ADMIN_USERNAMES: '', INVITE_CODE: 'TEST', COOKIE_SECURE: 'false', CONFIG_ENV_FILES: path.join(sessionDir, 'missing.env') },
         stdio: ['ignore', 'pipe', 'pipe']
     });
 

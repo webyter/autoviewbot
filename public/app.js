@@ -412,9 +412,11 @@ function applySettings(settings = {}) {
   $('antiLink').disabled = !adminToolsActive || connection.blockedFeatures?.includes('antilink') === true;
   $('antiLink').closest('.row')?.classList.toggle('row-disabled', !adminToolsActive);
   $('command-mode').value = ['private','public'].includes(settings.mode) ? settings.mode : 'self';
+  if ($('browserMode')) $('browserMode').value = settings.browserMode === 'web' ? 'web' : 'android';
   updateModeHint();
   $('commandPrefix').value = settings.commandPrefix || '.';
   $('aiPersona').value = settings.aiSystemPrompt || '';
+  if (typeof syncLists === 'function') syncLists(settings);
   const saveButton = document.getElementById('save-settings');
   if (saveButton) saveButton.disabled = true;
 }
@@ -683,7 +685,7 @@ async function changeConnection(action, body = {}) {
     connectionRequestPending = false;
     nextPollAt = 0;
     await refresh();
-    if (refreshError) renderConnection();
+    renderConnection();
   }
 }
 
@@ -702,6 +704,8 @@ function extractEmojis(value) {
   }
   return result;
 }
+
+const VALID_PREFIX = /^[!#$%&*+,./:;=?@^_~|-]{1,3}$/;
 
 async function saveSettings({ silent = false } = {}) {
   if (settingsSaving) {
@@ -724,6 +728,15 @@ async function saveSettings({ silent = false } = {}) {
     reactionError.hidden = !invalidReactions;
     reactionError.textContent = invalidReactions ? 'Use up to 10 emojis without other text.' : '';
     $('statusReactionEmojis').setAttribute('aria-invalid', String(invalidReactions));
+    const rawPrefix = $('commandPrefix').value.trim();
+    const cleanedPrefix = rawPrefix || '.';
+    const invalidPrefix = edits.has('commandPrefix') && !VALID_PREFIX.test(cleanedPrefix);
+    const prefixError = $('prefix-error');
+    if (prefixError) {
+      prefixError.hidden = !invalidPrefix;
+      prefixError.textContent = invalidPrefix ? 'Use 1–3 punctuation marks (e.g. . or !).' : '';
+    }
+    $('commandPrefix').setAttribute('aria-invalid', String(invalidPrefix));
     const values = {
       recoverDeleted: $('recoveryMessages').checked,
       recoverDeletedStatus: $('recoveryStatuses').checked,
@@ -742,17 +755,18 @@ async function saveSettings({ silent = false } = {}) {
       groupAdminTools: $('groupAdminTools').checked,
       antiLink: $('antiLink').checked,
       mode: $('command-mode').value,
-      commandPrefix: $('commandPrefix').value.trim() || '.',
+      browserMode: $('browserMode')?.value === 'web' ? 'web' : 'android',
+      commandPrefix: cleanedPrefix,
       aiSystemPrompt: $('aiPersona').value.trim(),
     };
     const payload = Object.fromEntries([...edits.keys()].map(key => [key, values[key]]));
-    // Keep an invalid reaction draft local. Other toggles must still save.
-    if (invalidReactions) {
-      delete payload.statusReaction;
-      if (!Object.keys(payload).length) {
-        saveStatus('Status reactions need attention.', true);
-        return;
-      }
+    // Keep invalid draft fields local. Other toggles must still save.
+    if (invalidReactions) delete payload.statusReaction;
+    if (invalidPrefix) delete payload.commandPrefix;
+    const hasInvalidDraft = invalidReactions || invalidPrefix;
+    if (hasInvalidDraft && !Object.keys(payload).length) {
+      saveStatus(invalidPrefix && !invalidReactions ? 'Command prefix needs attention.' : 'Status reactions need attention.', true);
+      return;
     }
     let chatAIDeclined = false;
     let result;
@@ -774,9 +788,11 @@ async function saveSettings({ silent = false } = {}) {
     for (const [key, revision] of edits) {
       if (revision <= saveRevision && Object.hasOwn(payload, key)) edits.delete(key);
     }
-    if (settingsRevision === saveRevision && invalidReactions) {
+    if (settingsRevision === saveRevision && hasInvalidDraft) {
       applySettings(result.settings);
-      saveStatus('Other settings saved. Check status reactions.', true);
+      saveStatus(invalidPrefix && !invalidReactions
+        ? 'Other settings saved. Check command prefix.'
+        : 'Other settings saved. Check status reactions.', true);
       if (chatAIDeclined) show('Auto-reply stayed off because the server needs a Groq key.', true);
     } else if (settingsRevision === saveRevision) {
       settingsDirty = false;
@@ -912,9 +928,9 @@ const settingKeys = {
 for (const id of [
   'recoveryMessages', 'recoveryStatuses', 'antiViewOnce', 'anticall', 'voiceNotes', 'voiceReplies', 'imageAI',
   'autoReply', 'autoStatusView', 'statusReact', 'antiTagStatus', 'groupAI',
-  'groupAdminTools', 'antiLink', 'command-mode', 'presence',
+  'groupAdminTools', 'antiLink', 'command-mode', 'presence', 'browserMode',
 ]) {
-  $(id).addEventListener('change', () => queueAutoSave(settingKeys[id] || id, 250));
+  $(id)?.addEventListener('change', () => queueAutoSave(settingKeys[id] || id, 250));
 }
 function updateReactionControls() {
   const enabled = $('autoStatusView').checked && !connection.blockedFeatures?.includes('statusReact');
@@ -1068,6 +1084,112 @@ window.addEventListener('hashchange', highlightNav);
 window.addEventListener('scroll', highlightNav, {passive:true});
 window.addEventListener('resize', highlightNav);
 highlightNav();
+
+const LIST_KEYS = ['allow', 'block', 'admins'];
+const listDirty = new Set();
+function syncLists(settings = {}) {
+  for (const key of LIST_KEYS) {
+    const field = $('list-' + key);
+    const badge = $('list-' + key + '-count');
+    if (!field || listDirty.has(key)) continue;
+    const values = Array.isArray(settings[key]) ? settings[key].filter(Boolean) : [];
+    field.value = values.join('\n');
+    if (badge) badge.textContent = String(values.length);
+  }
+}
+for (const key of LIST_KEYS) {
+  $('list-' + key)?.addEventListener('input', () => {
+    listDirty.add(key);
+    const result = $('lists-result');
+    if (result) result.textContent = 'Unsaved list changes.';
+  });
+}
+document.querySelectorAll('[data-list-save]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const key = btn.dataset.listSave;
+    const field = $('list-' + key);
+    const badge = $('list-' + key + '-count');
+    const result = $('lists-result');
+    if (!field || !LIST_KEYS.includes(key)) return;
+    btn.disabled = true;
+    try {
+      const data = await api('/settings/update-lists', {
+        method: 'POST',
+        body: JSON.stringify({ key, value: field.value })
+      });
+      listDirty.delete(key);
+      const saved = Array.isArray(data.values) ? data.values : [];
+      field.value = saved.join('\n');
+      if (badge) badge.textContent = String(saved.length);
+      if (result) result.textContent = `Saved ${key} (${saved.length} number${saved.length === 1 ? '' : 's'}).`;
+      show(`Saved ${key} list.`);
+    } catch (err) {
+      const msg = friendlyError(err);
+      if (result) result.textContent = msg;
+      show(msg, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+});
+
+$('export-backup')?.addEventListener('click', async () => {
+  const btn = $('export-backup');
+  const result = $('backup-result');
+  btn.disabled = true;
+  try {
+    const data = await api('/api/backup/export');
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'autoviewer-settings.json';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (result) result.textContent = 'Settings backup exported.';
+    show('Settings backup downloaded.');
+  } catch (err) {
+    const msg = friendlyError(err);
+    if (result) result.textContent = msg;
+    show(msg, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('import-backup-btn')?.addEventListener('click', async () => {
+  const btn = $('import-backup-btn');
+  const fileInput = $('import-backup-file');
+  const result = $('backup-result');
+  const file = fileInput?.files?.[0];
+  if (!file) {
+    if (result) result.textContent = 'Choose a backup JSON file first.';
+    show('Choose a backup JSON file first.', true);
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const text = await file.text();
+    const payload = JSON.parse(text);
+    const data = await api('/api/backup/import', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    fileInput.value = '';
+    const msg = `Imported ${data.applied ?? 0} setting${data.applied === 1 ? '' : 's'}.`;
+    if (result) result.textContent = msg;
+    show(msg);
+    await refresh();
+  } catch (err) {
+    const msg = err instanceof SyntaxError ? 'Invalid JSON backup file.' : friendlyError(err);
+    if (result) result.textContent = msg;
+    show(msg, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 initContactAdmin();
 restoreAuthentication();

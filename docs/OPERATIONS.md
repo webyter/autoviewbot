@@ -156,11 +156,12 @@ the service, extract the archive to a staging directory, copy the extracted
 `session/` contents into the configured `SESSION_DIR`, then start the service.
 The live manager lock is excluded from the archive.
 
-Settings **export** was removed — there is no backup download endpoint.
-`POST /api/backup/import` remains so a settings file exported earlier can
-still be restored. Import accepts only validated user-editable settings;
-account roles, rental expiry, lifecycle state and secrets cannot be imported.
-This API does not restore WhatsApp credentials; the full archive does.
+Settings export (`GET /api/backup/export`) downloads a JSON file containing
+only non-secret user-editable settings (including device identity and contact
+lists). `POST /api/backup/import` restores validated user-editable settings;
+account roles, rental expiry, lifecycle state and secrets cannot be imported or
+exported. This API does not export or restore WhatsApp credentials; the full
+archive above does.
 
 ### Manager lock and graceful restart
 

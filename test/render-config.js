@@ -42,10 +42,12 @@ async function t(name, fn) {
 
     await t('quotes values YAML would misread', () => {
         assert.strictEqual(yamlString('20.18.0'), '"20.18.0"');
-        assert.strictEqual(yamlString('233531556024'), '"233531556024"');
+        assert.strictEqual(yamlString('22.10'), '"22.10"');
+        assert.strictEqual(yamlString('15550000001'), '"15550000001"');
         assert.strictEqual(yamlString('true'), '"true"');
         assert.strictEqual(yamlString('free'), 'free');
         assert.strictEqual(yamlString('has: colon'), '"has: colon"');
+        assert.strictEqual(yamlString('say "hi"\nnext'), '"say \\"hi\\"\\nnext"');
     });
 
     await t('keeps the public URL when it is known', () => {
@@ -57,6 +59,7 @@ async function t(name, fn) {
     await t('falls back to a placeholder without a public URL', () => {
         const y = renderBlueprint({});
         assert.ok(/key: PUBLIC_URL\s*\n\s*sync: false/.test(y));
+        assert.ok(/key: ADMIN_CONTACT\s*\n\s*sync: false/.test(y));
     });
 
     await t('preserves hand-made choices when regenerating', () => {
@@ -116,7 +119,8 @@ async function t(name, fn) {
 
     await t('the shipped render.yaml is in sync with the generator', () => {
         const file = path.join(__dirname, '..', 'render.yaml');
-        const res = writeRenderConfig({ file, envFile: path.join(__dirname, '..', '.env'), write: false });
+        const absentEnv = path.join(os.tmpdir(), `av-no-env-${process.pid}.env`);
+        const res = writeRenderConfig({ file, envFile: absentEnv, write: false });
         assert.strictEqual(res.changed, false, 'run `npm run render:init` and commit render.yaml');
     });
 

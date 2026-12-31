@@ -260,10 +260,21 @@ async function loadUsers() {
     if (revision !== usersRevision) return;
     // 403 is a valid session without administrator rights, not a dead table.
     if (error.status === 401 || error.status === 403) {
+      window.sessionApi?.reset?.();
       window.location.replace('/');
       return;
     }
     setError(error.message);
+    if (!users.length) {
+      const list = $('admin-users');
+      if (list) {
+        list.replaceChildren();
+        const empty = document.createElement('div');
+        empty.className = 'empty-state admin-empty';
+        empty.textContent = 'Could not load accounts.';
+        list.append(empty);
+      }
+    }
   } finally {
     if (revision === usersRevision) refresh.disabled = false;
   }
@@ -294,28 +305,40 @@ async function updateUser(userId, changes) {
 }
 
 async function deleteBot(userId, label) {
+  if (pendingAccounts.has(userId)) return;
   if (!window.confirm(`Delete the bot data for ${label}? This will unlink WhatsApp and remove cached/recovered bot data for this account.`)) {
     return;
   }
+  pendingAccounts.add(userId);
+  renderUsers();
   try {
     const result = await api(`/api/admin/users/${encodeURIComponent(userId)}/bot`, { method: 'DELETE' });
     show(result.logoutSent ? 'Logout requested and local data removed.' : 'Local data removed. Check Linked devices in WhatsApp.');
     await loadUsers();
   } catch (error) {
     show(error.message, true);
+  } finally {
+    pendingAccounts.delete(userId);
+    renderUsers();
   }
 }
 
 async function deleteAccount(userId, label) {
+  if (pendingAccounts.has(userId)) return;
   if (!window.confirm(`Permanently delete account "${label}"? This will delete the user account and wipe all bot data.`)) {
     return;
   }
+  pendingAccounts.add(userId);
+  renderUsers();
   try {
     await api(`/api/admin/users/${encodeURIComponent(userId)}`, { method: 'DELETE' });
     show('Account deleted.');
     await loadUsers();
   } catch (error) {
     show(error.message, true);
+  } finally {
+    pendingAccounts.delete(userId);
+    renderUsers();
   }
 }
 
@@ -390,14 +413,14 @@ async function loadInvites() {
         revoke.type = 'button';
         revoke.className = 'button button-outline';
         revoke.textContent = 'Revoke';
-        revoke.addEventListener('click', () => revokeInvite(invite.id));
+        revoke.addEventListener('click', () => revokeInvite(invite.id, revoke));
         actions.append(revoke);
       } else {
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'button button-danger';
         delBtn.textContent = 'Delete';
-        delBtn.addEventListener('click', () => deleteInvite(invite.id));
+        delBtn.addEventListener('click', () => deleteInvite(invite.id, delBtn));
         actions.append(delBtn);
       }
       card.append(details, actions);
@@ -406,6 +429,7 @@ async function loadInvites() {
   } catch (error) {
     if (revision !== invitesRevision) return;
     if (error.status === 401 || error.status === 403) {
+      window.sessionApi?.reset?.();
       window.location.replace('/');
       return;
     }
@@ -461,7 +485,8 @@ async function copyInvite() {
   }
 }
 
-async function revokeInvite(id) {
+async function revokeInvite(id, button) {
+  if (button) button.disabled = true;
   try {
     await api('/api/admin/invites/revoke', {
       method: 'POST',
@@ -471,11 +496,13 @@ async function revokeInvite(id) {
     show('Invite revoked.');
     loadInvites();
   } catch (error) {
+    if (button) button.disabled = false;
     show(error.message, true);
   }
 }
 
-async function deleteInvite(id) {
+async function deleteInvite(id, button) {
+  if (button) button.disabled = true;
   try {
     await api('/api/admin/invites/delete', {
       method: 'POST',
@@ -484,6 +511,7 @@ async function deleteInvite(id) {
     show('Invite deleted.');
     loadInvites();
   } catch (error) {
+    if (button) button.disabled = false;
     show(error.message, true);
   }
 }
@@ -587,12 +615,15 @@ async function loadNotifications() {
       delBtn.className = 'button button-danger';
       delBtn.textContent = 'Delete';
       delBtn.addEventListener('click', async () => {
+        if (delBtn.disabled) return;
         if (!window.confirm(`Delete notification "${notif.title}"?`)) return;
+        delBtn.disabled = true;
         try {
           await api(`/api/admin/notifications/${encodeURIComponent(notif.id)}`, { method: 'DELETE' });
           show('Notification deleted.');
           loadNotifications();
         } catch (err) {
+          delBtn.disabled = false;
           show(err.message, true);
         }
       });
@@ -604,6 +635,7 @@ async function loadNotifications() {
   } catch (error) {
     if (revision !== notificationsRevision) return;
     if (error.status === 401 || error.status === 403) {
+      window.sessionApi?.reset?.();
       window.location.replace('/');
       return;
     }
@@ -682,6 +714,12 @@ async function loadSettings() {
       $('admin-groq').placeholder = 'Configured (enter new key to replace)';
     }
   } catch (error) {
+    if (error.status === 401 || error.status === 403) {
+      window.sessionApi?.reset?.();
+      window.location.replace('/');
+      return;
+    }
+    for (const id of fields) $(id).disabled = false;
     show('Could not load server settings. Reload to try again. ' + error.message, true);
   }
 }
@@ -756,10 +794,111 @@ async function loadPerformance() {
     $('resource-failed').textContent = commands ? String(commands.failed) : '—';
     $('resource-acks').textContent = commands ? commands.acknowledged + ' / ' + commands.submitted : '—';
     $('resource-workers').textContent = `${data.workers?.reported ?? 0}/${data.workers?.total ?? 0}`;
-  } catch {
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) {
+      window.sessionApi?.reset?.();
+      window.location.replace('/');
+      return;
+    }
     for (const id of ['resource-memory', 'resource-cpu', 'resource-workers', 'resource-commands', 'resource-failed', 'resource-acks']) $(id).textContent = 'Unavailable';
   } finally { performanceLoading = false; }
 }
+let auditRevision = 0;
+async function loadAudit() {
+  const revision = ++auditRevision;
+  const list = $('audit-list');
+  const button = $('refresh-audit');
+  if (!list) return;
+  if (button) button.disabled = true;
+  try {
+    const limit = Number($('audit-limit')?.value) || 50;
+    const data = await api(`/api/admin/audit?limit=${encodeURIComponent(limit)}`);
+    if (revision !== auditRevision) return;
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    list.replaceChildren();
+    if (!entries.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state admin-empty';
+      empty.textContent = 'No audit events recorded yet.';
+      list.append(empty);
+      return;
+    }
+    for (const entry of entries) {
+      const row = document.createElement('div');
+      row.className = 'audit-row';
+      const action = document.createElement('span');
+      action.className = 'audit-action';
+      action.textContent = String(entry.action || 'event');
+      const detail = document.createElement('span');
+      detail.className = 'audit-detail';
+      const meta = [];
+      if (entry.actor) meta.push(`@${entry.actor}`);
+      if (entry.target) meta.push(`→ @${entry.target}`);
+      if (entry.ip) meta.push(String(entry.ip));
+      if (entry.list) meta.push(`list: ${entry.list} (${entry.count ?? 0})`);
+      if (entry.feature) meta.push(`feature: ${entry.feature}`);
+      if (entry.maxInstances) meta.push(`max bots: ${entry.maxInstances}`);
+      if (entry.code) meta.push(`code: ${entry.code}`);
+      if (entry.applied !== undefined) meta.push(`applied: ${entry.applied}`);
+      detail.textContent = meta.join(' · ') || '—';
+      const time = document.createElement('span');
+      time.className = 'audit-time';
+      time.textContent = entry.ts ? new Date(entry.ts).toLocaleString() : '—';
+      row.append(action, detail, time);
+      list.append(row);
+    }
+  } catch (error) {
+    if (revision !== auditRevision) return;
+    if (error.status === 401 || error.status === 403) {
+      window.sessionApi?.reset?.();
+      window.location.replace('/');
+      return;
+    }
+    list.replaceChildren();
+    const empty = document.createElement('div');
+    empty.className = 'empty-state admin-empty';
+    empty.textContent = 'Could not load audit log.';
+    list.append(empty);
+  } finally {
+    if (button && revision === auditRevision) button.disabled = false;
+  }
+}
+
+async function loadConfig() {
+  const input = $('admin-max-instances');
+  const button = $('save-admin-max-instances');
+  if (!input || !button) return;
+  try {
+    const data = await api('/api/admin/config');
+    if (Number.isFinite(data.maxInstances)) input.value = String(data.maxInstances);
+  } catch { /* keep default value */ }
+}
+
+async function saveMaxInstances() {
+  const input = $('admin-max-instances');
+  const button = $('save-admin-max-instances');
+  if (!input || !button) return;
+  const maxInstances = Number(input.value);
+  if (!Number.isInteger(maxInstances) || maxInstances < 1 || maxInstances > 50) {
+    show('Max bots must be a whole number between 1 and 50.', true);
+    return;
+  }
+  button.disabled = true;
+  try {
+    const data = await api('/api/admin/config', {
+      method: 'POST',
+      body: JSON.stringify({ maxInstances }),
+    });
+    input.value = String(data.maxInstances ?? maxInstances);
+    show(`Max concurrent bots saved: ${input.value}`);
+    loadAudit();
+  } catch (err) {
+    show(err.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 $('account-filter').addEventListener('change', renderUsers);
 $('refresh-users').addEventListener('click', () => { loadUsers(); loadPerformance(); });
 setInterval(loadPerformance, 30000);
@@ -774,8 +913,10 @@ $('admin-notify-form').addEventListener('submit', event => {
   if (!$('send-notification').disabled) sendNotification();
 });
 $('admin-contact-form').addEventListener('submit', event => event.preventDefault());
-for (const field of ['admin-whatsapp', 'admin-groq']) {
-  $(field).addEventListener('keydown', event => {
+for (const field of ['admin-whatsapp', 'admin-groq', 'admin-max-instances']) {
+  const el = $(field);
+  if (!el) continue;
+  el.addEventListener('keydown', event => {
     if (event.key !== 'Enter' || event.isComposing) return;
     event.preventDefault();
     $('save-' + field).click();
@@ -784,6 +925,9 @@ for (const field of ['admin-whatsapp', 'admin-groq']) {
 $('refresh-notifications').addEventListener('click', loadNotifications);
 $('save-admin-whatsapp').addEventListener('click', saveAdminWhatsApp);
 $('save-admin-groq').addEventListener('click', saveAdminGroq);
+$('save-admin-max-instances')?.addEventListener('click', saveMaxInstances);
+$('refresh-audit')?.addEventListener('click', loadAudit);
+$('audit-limit')?.addEventListener('change', loadAudit);
 $('admin-signout').addEventListener('click', signOut);
 
 $('rental-modal-close').addEventListener('click', closeRentalModal);
@@ -807,3 +951,5 @@ loadUsers();
 loadInvites();
 loadNotifications();
 loadSettings();
+loadConfig();
+loadAudit();

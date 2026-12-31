@@ -1,9 +1,11 @@
+const path = require('path');
+
 module.exports = {
   apps: [
     {
       name: 'autoviewer',
-      script: '/home/ubuntu/autoviewbot/autoviewer.js',
-      cwd: '/home/ubuntu/autoviewbot',
+      script: path.join(__dirname, 'autoviewer.js'),
+      cwd: __dirname,
       node_args: '--max-old-space-size=300',
       max_memory_restart: '450M',
       kill_timeout: 12000,

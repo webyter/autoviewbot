@@ -77,7 +77,7 @@ async function t(name, fn) {
             anticall: false,
             statusReact: true,
             reactEmojis: ['❤️', '💚'],
-            admins: ['233502289002']
+            admins: ['15550000002']
         };
         const parentMessages = [];
         const handler = makeHandleOwnerCommand({
@@ -92,7 +92,7 @@ async function t(name, fn) {
             getProto: () => ({}),
             getStatusStore: () => new Map(),
             getMsgStore: () => new Map(),
-            getOwnerJid: () => '233531556024@s.whatsapp.net',
+            getOwnerJid: () => '15550000001@s.whatsapp.net',
             clearHistory: () => {},
             historyKey: () => 'k',
             markStatusAsViewed: async () => {},
@@ -104,27 +104,27 @@ async function t(name, fn) {
             sendMessage: async (jid, content) => { replies.push({ jid, content }); }
         };
         const ownerMsg = {
-            key: { fromMe: true, remoteJid: '233531556024@s.whatsapp.net' },
+            key: { fromMe: true, remoteJid: '15550000001@s.whatsapp.net' },
             message: { conversation: '.anticall on' }
         };
 
         // Test .anticall on
-        await handler(mockSock, '.anticall on', ownerMsg, '233531556024@s.whatsapp.net');
+        await handler(mockSock, '.anticall on', ownerMsg, '15550000001@s.whatsapp.net');
         assert.strictEqual(userSettings.anticall, true);
         assert.strictEqual(parentMessages[0].type, 'UPDATE_SETTINGS');
         assert.strictEqual(parentMessages[0].changes.anticall, true);
 
         // Test .emojis
-        await handler(mockSock, '.emojis 🔥 👏 💙', ownerMsg, '233531556024@s.whatsapp.net');
+        await handler(mockSock, '.emojis 🔥 👏 💙', ownerMsg, '15550000001@s.whatsapp.net');
         assert.deepStrictEqual(userSettings.reactEmojis, ['🔥', '👏', '💙']);
 
         // Test .statusreact emojis
-        await handler(mockSock, '.statusreact emojis 🌟 ✨', ownerMsg, '233531556024@s.whatsapp.net');
+        await handler(mockSock, '.statusreact emojis 🌟 ✨', ownerMsg, '15550000001@s.whatsapp.net');
         assert.deepStrictEqual(userSettings.reactEmojis, ['🌟', '✨']);
 
         // Test .settings includes anticall and emojis
         replies.length = 0;
-        await handler(mockSock, '.settings', ownerMsg, '233531556024@s.whatsapp.net');
+        await handler(mockSock, '.settings', ownerMsg, '15550000001@s.whatsapp.net');
         assert.ok(replies.length > 0, 'settings should reply');
         const settingsText = replies[0].content.text;
         assert.ok(settingsText.includes('Anti-call'), 'settings must contain Anti-call');

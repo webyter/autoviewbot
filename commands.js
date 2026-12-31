@@ -21,11 +21,12 @@ async function socketLatency(sock) {
     const start = performance.now();
     let timer;
     try {
-        const query = sock.query({
+        const query = Promise.resolve().then(() => sock.query({
             tag: 'iq',
             attrs: { to: '@s.whatsapp.net', type: 'get', xmlns: 'w:p' },
             content: [{ tag: 'ping', attrs: {} }]
-        }, 2000);
+        }, 2000));
+        query.catch(() => {}); // prevent unhandledRejection if the 2s race timer wins
         // A stalled socket must not hold up the entire chat's command queue.
         const response = await Promise.race([query, new Promise(resolve => {
             timer = setTimeout(resolve, 2000);
@@ -37,7 +38,7 @@ async function socketLatency(sock) {
 
 module.exports = function makeHandleOwnerCommand(deps) {
     const lastAnnouncement = new Map();
-    const { sendToParent, loadBaileys, getCurrentSocket, getStatusStore, getMsgStore, getOwnerJid, clearHistory, historyKey, markStatusAsViewed } = deps;
+    const { sendToParent, loadBaileys, getCurrentSocket, getStatusStore, getMsgStore, getOwnerJid, clearHistory, clearAllHistory, historyKey, markStatusAsViewed } = deps;
 
     // Adapt the VPS worker's native status cache (id -> Baileys message) to
     // the GitHub command engine's shape (id -> { message, participant, ts }).
@@ -133,7 +134,7 @@ async function mentionJidFor(sock, chatJid, rawJid, m) {
     let j = rawJid.includes('@') ? rawJid : rawJid + '@s.whatsapp.net';
     try {
         const { isLidUser, isPnUser, jidNormalizedUser } = await loadBaileys();
-        if (isPnUser(j)) return j;
+        if (isPnUser(j)) return jidNormalizedUser(j);
         if (!isLidUser(j)) return j;
         const alt = commandContent(m?.message).context.participantAlt;
         if (alt && isPnUser(alt)) return jidNormalizedUser(alt);
@@ -254,7 +255,7 @@ async function handleOwnerCommand(sock, body, m, jid, fail = () => {}) {
             // Avoid publishing phone lists, instructions or account settings
             // in the group or to the other person in an owner's DM.
             if (isOwner) to = getOwnerJid?.() || sock.user?.id;
-            else if (jid.endsWith('@g.us')) to = m.key.participant || m.participant;
+            else if (jid.endsWith('@g.us')) to = (senderNum ? senderNum + '@s.whatsapp.net' : null) || m.key.participantAlt || m.key.participant || m.participant;
             if (!to) return;
             to = jidNormalizedUser(to);
         }
@@ -296,7 +297,16 @@ async function handleOwnerCommand(sock, body, m, jid, fail = () => {}) {
         } else {
             sendToParent({ type: 'UPDATE_SETTINGS', changes });
         }
-        for (const [k, v] of Object.entries(changes)) userSettings[k] = v;
+        const prevPersona = deps.userSettings.botInstructions || deps.userSettings.persona;
+        const wasChatOn = deps.userSettings.autoreply;
+        for (const [k, v] of Object.entries(changes)) {
+            userSettings[k] = v;
+            if (k === 'persona' || k === 'botInstructions') deps.userSettings.persona = v;
+        }
+        if (prevPersona !== (deps.userSettings.botInstructions || deps.userSettings.persona) ||
+            (wasChatOn && !deps.userSettings.autoreply)) {
+            clearAllHistory?.();
+        }
         await reply(okMsg);
         return true;
     };

@@ -6,6 +6,8 @@ kill_timeout = "30s"
 [env]
   NODE_ENV = "production"
   PORT = "8080"
+  COOKIE_SECURE = "true"
+  TRUST_PROXY = "1"
 
 [http_service]
   internal_port = 8080
@@ -13,6 +15,13 @@ kill_timeout = "30s"
   auto_stop_machines = false
   auto_start_machines = true
   min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+    method = "GET"
+    path = "/readyz"
 
 [[mounts]]
   source = "session_data"

@@ -9,13 +9,24 @@
 
 const assert = require('assert');
 const fs = require('fs');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const vm = require('vm');
 const { spawn } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
-const PORT = 39917;
+
+function freePort() {
+    return new Promise((resolve, reject) => {
+        const s = net.createServer();
+        s.once('error', reject);
+        s.listen(0, '127.0.0.1', () => {
+            const { port } = s.address();
+            s.close(() => resolve(port));
+        });
+    });
+}
 
 let child;
 let passed = 0;
@@ -36,22 +47,44 @@ function extractScripts(html) {
     return out;
 }
 
+function extractExternalScripts(html) {
+    const out = [];
+    const re = /<script[^>]*\bsrc="(\/[^"?#]+)(?:\?[^"]*)?"/gi;
+    let m;
+    while ((m = re.exec(html))) {
+        const file = path.join(ROOT, 'public', m[1].replace(/^\/+/, ''));
+        if (fs.existsSync(file)) out.push(fs.readFileSync(file, 'utf8'));
+    }
+    return out;
+}
+
 (async () => {
     console.log('\nrendered page scripts (dashboard / admin / login / register)');
-    for (const file of ['session-api.js', 'app.js', 'admin.js', 'register.js']) {
+    for (const file of ['theme.js', 'no-zoom.js', 'session-api.js', 'app.js', 'admin.js', 'register.js', 'password-toggle.js']) {
         t(`${file} parses`, () => new vm.Script(fs.readFileSync(path.join(ROOT, 'public', file), 'utf8'), { filename: file }));
     }
     for (const file of ['index.html', 'admin.html', 'register.html']) {
-        t(`${file} permits accessible zoom`, () => {
+        t(`${file} disables mobile zoom`, () => {
             const html = fs.readFileSync(path.join(ROOT, 'public', file), 'utf8');
-            assert.ok(!/user-scalable=no|maximum-scale=1|src="\/no-zoom\.js"/.test(html));
+            assert.ok(/user-scalable=no/.test(html), 'missing user-scalable=no');
+            assert.ok(/maximum-scale=1/.test(html), 'missing maximum-scale=1');
+            assert.ok(/src="\/no-zoom\.js/.test(html), 'missing /no-zoom.js');
         });
     }
 
+    const PORT = await freePort();
     const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'av-page-'));
     child = spawn(process.execPath, [path.join(ROOT, 'autoviewer.js')], {
         cwd: ROOT,
-        env: { ...process.env, PORT: String(PORT), SESSION_DIR: sessionDir, NODE_ENV: 'development' },
+        env: {
+            ...process.env,
+            PORT: String(PORT),
+            SESSION_DIR: sessionDir,
+            NODE_ENV: 'development',
+            COOKIE_SECURE: 'false',
+            ADMIN_USERNAMES: '',
+            CONFIG_ENV_FILES: path.join(sessionDir, 'missing.env')
+        },
         stdio: ['ignore', 'pipe', 'pipe']
     });
 
@@ -148,9 +181,8 @@ function extractScripts(html) {
         });
         t(`${p} has no dangling function calls`, () => {
             // Helpers that were removed in earlier rounds must not be called
-            // from the page any more (a dangling call is a ReferenceError that
-            // kills the whole inline script).
-            const scripts = extractScripts(html).join('\n');
+            // from inline or external page scripts.
+            const scripts = [...extractScripts(html), ...extractExternalScripts(html)].join('\n');
             const removed = ['loadKeys', 'loadWebhooks', 'buildLocalTools', 'runLocalTool', 'fireWebhook'];
             for (const name of removed) {
                 assert.ok(!new RegExp(`\\b${name}\\s*\\(`).test(scripts), `page still calls removed helper "${name}()"`);

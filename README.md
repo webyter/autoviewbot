@@ -54,6 +54,12 @@ See [`.env.example`](.env.example) for all available options.
 
 ## Dashboard accounts
 
+Use the header toggle to switch between **Light** and **Dark** themes.
+
+Under **Link WhatsApp**, choose a **Device Identity**: `Android Companion (View-Once)` is the default for view-once delivery on compatible personal Android accounts. Switch to `Web · Chrome (iPhone / Business)` and re-pair if WhatsApp rejects Android companion pairing with code `516`/`401`.
+
+Expand **Contacts & access lists** to edit your auto-reply Allowlist, Blocklist, and Bot Admins from the dashboard. Expand **Settings backup & restore** to export (`GET /api/backup/export`) or import (`POST /api/backup/import`) non-secret workspace settings as JSON.
+
 Open **Account** to edit your workspace display name, check your role and access dates, or change your password. Changing the password invalidates other web logins and keeps the current browser signed in. Your workspace display name is independent of your WhatsApp profile and ChatAI persona.
 
 **Stop bot** preserves the link. **Restart worker** uses the saved credentials. **Unlink WhatsApp** removes local credentials and cached recovery data after confirmation. When the worker is online it also requests device logout. Check **Linked devices** on your phone to confirm removal, especially if the worker was offline.
@@ -65,6 +71,14 @@ Under **Accounts and bots**, filter members by subscription status or suspension
 Expand **Account features** to see current settings. Check the features a member may use and choose **Save permissions**. Removing permission switches the feature off and prevents reactivation through the dashboard or WhatsApp commands. Restoring permission leaves it off until the member enables it.
 
 Members see a dashboard reminder during the last 7 days, 3 days and 24 hours of their subscription. Dismissing a reminder hides it for that stage. Renewing recalculates the schedule. These reminders do not send WhatsApp messages.
+
+The **Administration** page also includes an **Audit log** viewer (`/api/admin/audit`) and a **Max concurrent bots** setting (`/api/admin/config`) under **System settings**.
+
+## Architecture
+
+- **`autoviewer.js`** — thin server entrypoint wiring `lib/server/` (`security`, `worker-manager`, `routes-auth`, `routes-settings`, `routes-admin`, `routes-health`) and `lib/compat-api.js`.
+- **`bot_worker.js`** — per-account WhatsApp worker delegating to `lib/worker/` (`socket-config`, `message-utils`, `anti-viewonce`, `anti-delete`, `status-handler`, `antilink`, `ai-handler`).
+- **`public/`** — zero-build vanilla HTML/CSS/JS SPA using `baileys@7.3.1` on the backend and a CSP-safe Emerald & Slate design system with Light/Dark theme support.
 
 ## Common WhatsApp Commands
 
