@@ -24,6 +24,7 @@ const { resolveBrowserMode, resolveBrowserTuple, isAndroidBrowser, requestAndroi
 const { unwrapContent, createAuthorResolver, prepareRecoveredContent, filterAppendBatch } = require('./lib/worker/message-utils');
 const { handleAntiViewOnce, findViewOnce, isViewOnceTarget } = require('./lib/worker/anti-viewonce');
 const { handleAntiDelete } = require('./lib/worker/anti-delete');
+const { extractEditPayload, handleAntiEdit } = require('./lib/worker/anti-edit');
 const { markStatusAsViewed, handleStatusAutomation, handleStatusHistorySync } = require('./lib/worker/status-handler');
 const { handleAntiLink } = require('./lib/worker/antilink');
 const { handleAutoReply } = require('./lib/worker/ai-handler');
@@ -115,6 +116,7 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
         autoreply: false,
         antideleteMsg: true,
         antideleteStatus: true,
+        antiedit: true,
         autostatus: true,
         statusReact: true,
         antiTagStatus: false,
@@ -398,6 +400,7 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
         log: (m) => console.log(`[Worker:${userId}] RecoveryCache: ${m}`)
     });
     const _revokedIds = new Set();
+    const _editedAlerts = new Set();
     const _alertedStatus = new Map();
     const STATUS_ALERT_TTL = 60 * 60 * 1000;
     const _reactedStatus = new Map();
@@ -419,6 +422,7 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
         _lidPnCache.clear();
         healedSessions.clear();
         _revokedIds.clear();
+        _editedAlerts.clear();
         _alertedStatus.clear();
         _reactedStatus.clear();
         console.log(`[Worker:${userId}] Cache purge complete (2-day interval).`);
@@ -686,6 +690,15 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
             if (shuttingDown || sock !== currentSocket || !Array.isArray(updates)) return;
             activity.receiptsUpdated(updates);
             for (const { key, update } of updates) {
+                const edit = extractEditPayload({ key, update });
+                if (edit) {
+                    void handleAntiEdit({
+                        sock, edit, state, userSettings, ownerJid: _ownerJid, jidNormalizedUser,
+                        msgStore: _msgStoreFacade, recoveryCache: _recoveryCache,
+                        editedAlerts: _editedAlerts, resolveAuthorJid, log: console
+                    }).catch(e => console.error('[Anti-Edit] Update error:', e.message));
+                    continue;
+                }
                 if (update?.message && key?.id && key.remoteJid && key.remoteJid !== 'status@broadcast' &&
                     !update.message.protocolMessage && !update.message.reactionMessage) {
                     const unwrapped = unwrapContent(update.message);
@@ -774,14 +787,16 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
                         }
 
                         const isRevokeMsg = !!(m.message?.protocolMessage && (m.message.protocolMessage.type === 0 || m.message.protocolMessage.type === 'REVOKE'));
+                        const editPayload = extractEditPayload({ key: m.key, rawMessage, message: m.message });
+                        const isEditMsg = Boolean(editPayload);
                         const isReactionMsg = !!m.message?.reactionMessage;
 
                         if (jid === 'status@broadcast') {
-                            if (!isRevokeMsg && !isReactionMsg) {
+                            if (!isRevokeMsg && !isEditMsg && !isReactionMsg) {
                                 console.log(`[Status] Stanza received from ${(m.key.participant || 'unknown').split('@')[0]} (id: ${m.key.id}${m.key.fromMe ? ', own' : ''})`);
                                 _recoveryCache.putStatus(m.key.id, m.message, m.key, m.messageTimestamp);
                             }
-                        } else if (!isRevokeMsg && !isReactionMsg) {
+                        } else if (!isRevokeMsg && !isEditMsg && !isReactionMsg) {
                             const isIncomingViewOnce = Boolean(
                                 m.key.isViewOnce === true ||
                                 findViewOnce(rawMessage) ||
@@ -806,6 +821,15 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
                                 statusStore: _statusStoreFacade, msgStore: _msgStoreFacade,
                                 revokedIds: _revokedIds, alertedStatus: _alertedStatus, statusAlertTtl: STATUS_ALERT_TTL,
                                 resolveAuthorJid, prepareRecoveredContent: recoverContent, copyNForward, log: console
+                            });
+                            continue;
+                        }
+
+                        if (isEditMsg) {
+                            await handleAntiEdit({
+                                sock, edit: editPayload, state, userSettings, ownerJid: _ownerJid, jidNormalizedUser,
+                                msgStore: _msgStoreFacade, recoveryCache: _recoveryCache,
+                                editedAlerts: _editedAlerts, resolveAuthorJid, log: console
                             });
                             continue;
                         }

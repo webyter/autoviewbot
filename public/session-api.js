@@ -85,5 +85,5 @@ window.sessionApi = (() => {
         if ((authRoute || path === '/api/account/password') && write) reset();
         return data;
     }
-    return { api, reset, isAuthenticated: async () => (await getToken()).authenticated === true };
+    return { api, reset, getContext: () => pageSession?.context || null, isAuthenticated: async () => (await getToken()).authenticated === true };
 })();

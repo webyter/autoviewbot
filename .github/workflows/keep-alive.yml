@@ -31,8 +31,14 @@ jobs:
       - name: Ping the service
         env:
           SELF_URL: ${{ secrets.SELF_URL }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          SELF_URL="$(printf '%s' "${SELF_URL:-}" | xargs)"
           if [ -z "$SELF_URL" ]; then
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              echo "::notice::SELF_URL secret is not configured; skipping scheduled keep-alive ping."
+              exit 0
+            fi
             echo "::error::SELF_URL secret is not configured."
             exit 1
           fi

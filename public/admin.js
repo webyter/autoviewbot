@@ -113,7 +113,7 @@ function renderUsers() {
     const labels = {
       autoreply:'ChatAI', voiceNotes:'Voice notes', voiceReplies:'Voice replies', imageAI:'Photo analysis',
       groupChatAI:'Group AI', antideleteMsg:'Message recovery', antideleteStatus:'Status recovery',
-      autostatus:'Status viewing', statusReact:'Status reactions', anticall:'Reject calls',
+      antiedit:'Edit recovery', autostatus:'Status viewing', statusReact:'Status reactions', anticall:'Reject calls',
       antilink:'Anti-link', groupAdmin:'Group tools', antiTagStatus:'Tag alerts',
       antivv:'View-once recovery', publicCommands:'Public commands'
     };
@@ -239,6 +239,60 @@ function renderUsers() {
   }
 }
 
+let adminSse = null;
+let adminSseRetry = null;
+let adminSseFailures = 0;
+let adminRefreshTimer = null;
+
+function disconnectAdminEvents() {
+  clearTimeout(adminSseRetry);
+  adminSseRetry = null;
+  clearTimeout(adminRefreshTimer);
+  adminRefreshTimer = null;
+  if (adminSse) {
+    adminSse.close();
+    adminSse = null;
+  }
+}
+
+function connectAdminEvents() {
+  if (typeof EventSource !== 'function' || adminSse) return;
+  const ctx = window.sessionApi?.getContext?.();
+  const url = ctx ? '/api/events?context=' + encodeURIComponent(ctx) : '/api/events';
+  const es = new EventSource(url);
+  adminSse = es;
+  const markOpen = () => {
+    if (adminSse !== es) return;
+    adminSseFailures = 0;
+  };
+  es.addEventListener('open', markOpen);
+  es.addEventListener('connected', markOpen);
+  es.addEventListener('admin', () => {
+    if (adminSse !== es || adminRefreshTimer) return;
+    adminRefreshTimer = setTimeout(() => {
+      adminRefreshTimer = null;
+      if (!document.hidden && permissionDrafts.size === 0 && pendingAccounts.size === 0) {
+        loadUsers();
+        loadPerformance();
+      }
+    }, 250);
+  });
+  es.onerror = () => {
+    if (adminSse !== es) return;
+    es.close();
+    adminSse = null;
+    adminSseFailures += 1;
+    if (adminSseFailures <= 4 && !document.hidden) {
+      const delay = Math.min(30000, 5000 * Math.pow(2, adminSseFailures - 1));
+      clearTimeout(adminSseRetry);
+      adminSseRetry = setTimeout(() => {
+        adminSseRetry = null;
+        connectAdminEvents();
+      }, delay);
+    }
+  };
+}
+
 async function loadUsers() {
   const revision = ++usersRevision;
   const refresh = $('refresh-users');
@@ -247,6 +301,7 @@ async function loadUsers() {
   try {
     const data = await api('/api/admin/users');
     if (revision !== usersRevision) return;
+    if (!adminSse && !adminSseRetry && adminSseFailures === 0) connectAdminEvents();
     users = Array.isArray(data.users) ? data.users : [];
     const known = new Set(users.map(accountKey));
     for (const key of permissionDrafts.keys()) if (!known.has(key)) permissionDrafts.delete(key);
@@ -260,6 +315,7 @@ async function loadUsers() {
     if (revision !== usersRevision) return;
     // 403 is a valid session without administrator rights, not a dead table.
     if (error.status === 401 || error.status === 403) {
+      disconnectAdminEvents();
       window.sessionApi?.reset?.();
       window.location.replace('/');
       return;
@@ -517,6 +573,7 @@ async function deleteInvite(id, button) {
 }
 
 async function signOut() {
+  disconnectAdminEvents();
   try {
     await api('/api/logout', { method: 'POST', body: '{}' });
   } catch (error) {
@@ -527,6 +584,7 @@ async function signOut() {
   }
   window.location.replace('/');
 }
+window.addEventListener('beforeunload', disconnectAdminEvents);
 
 function updateNotifyTargets() {
   const select = $('notify-target');

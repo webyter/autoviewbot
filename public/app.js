@@ -153,7 +153,75 @@ $('device-panel').addEventListener('toggle', () => { if ($('device-panel').open)
 $('refresh-devices').onclick = loadDevices;
 $('revoke-others').onclick = () => revokeDevice($('revoke-others'));
 
+let sseSource = null;
+let sseConnected = false;
+let sseRetryTimer = null;
+let sseFailures = 0;
+let realtimeRefreshTimer = null;
+
+function disconnectEvents() {
+  clearTimeout(sseRetryTimer);
+  sseRetryTimer = null;
+  clearTimeout(realtimeRefreshTimer);
+  realtimeRefreshTimer = null;
+  sseConnected = false;
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+}
+
+function scheduleRealtimeRefresh() {
+  if ($('dashboard').hidden || connectionRequestPending || realtimeRefreshTimer) return;
+  realtimeRefreshTimer = setTimeout(() => {
+    realtimeRefreshTimer = null;
+    if (!$('dashboard').hidden && !connectionRequestPending) refresh();
+  }, 150);
+}
+
+function connectEvents() {
+  if (typeof EventSource !== 'function' || $('dashboard').hidden || sseSource) return;
+  const ctx = window.sessionApi.getContext?.();
+  const url = ctx ? '/api/events?context=' + encodeURIComponent(ctx) : '/api/events';
+  const es = new EventSource(url);
+  sseSource = es;
+  const markOpen = () => {
+    if (sseSource !== es) return;
+    sseConnected = true;
+    sseFailures = 0;
+  };
+  es.addEventListener('open', markOpen);
+  es.addEventListener('connected', markOpen);
+  es.addEventListener('session', () => {
+    if (sseSource !== es) return;
+    scheduleRealtimeRefresh();
+  });
+  es.addEventListener('notifications', () => {
+    if (sseSource !== es || $('dashboard').hidden) return;
+    notificationPollAt = 0;
+    loadNotifications();
+  });
+  es.onerror = () => {
+    if (sseSource !== es) return;
+    sseConnected = false;
+    es.close();
+    sseSource = null;
+    sseFailures += 1;
+    // Never call refresh() on SSE error so stale-tab isolation stays intact.
+    if (sseFailures <= 4 && !$('dashboard').hidden && !document.hidden) {
+      const delay = Math.min(30000, 5000 * Math.pow(2, sseFailures - 1));
+      clearTimeout(sseRetryTimer);
+      sseRetryTimer = setTimeout(() => {
+        sseRetryTimer = null;
+        connectEvents();
+      }, delay);
+    }
+  };
+}
+
 function setAuthenticated(authenticated) {
+  disconnectEvents();
+  sseFailures = 0;
   notificationRevision++;
   notificationsLoading = false;
   $('notifications-wrap').replaceChildren();
@@ -355,7 +423,7 @@ function renderLinkedAccount(account) {
 const permissionControls = {
   autoreply:'autoReply', voiceNotes:'voiceNotes', voiceReplies:'voiceReplies', imageAI:'imageAI',
   groupChatAI:'groupAI', antideleteMsg:'recoveryMessages', antideleteStatus:'recoveryStatuses',
-  autostatus:'autoStatusView', statusReact:'statusReact', anticall:'anticall', antilink:'antiLink',
+  antiedit:'antiEdit', autostatus:'autoStatusView', statusReact:'statusReact', anticall:'anticall', antilink:'antiLink',
   groupAdmin:'groupAdminTools', antiTagStatus:'antiTagStatus', antivv:'antiViewOnce'
 };
 function updateAntiVVControls() {
@@ -396,6 +464,7 @@ function applyPermissions() {
 function applySettings(settings = {}) {
   $('recoveryMessages').checked = settings.recoverDeleted === true;
   $('recoveryStatuses').checked = settings.recoverDeletedStatus === true;
+  if ($('antiEdit')) $('antiEdit').checked = settings.antiEdit !== false;
   $('antiViewOnce').checked = settings.antiViewOnce !== false;
   if ($('antiViewOnceDm')) $('antiViewOnceDm').checked = settings.antiViewOnceDm !== false;
   if ($('antiViewOnceGroups')) $('antiViewOnceGroups').checked = settings.antiViewOnceGroups !== false;
@@ -562,7 +631,10 @@ async function refresh() {
     }
     const pending = ['connecting', 'pairing', 'qr', 'reconnecting', 'disconnecting'].includes(data.status);
     refreshError = '';
-    nextPollAt = Date.now() + (pending || data.retryAt ? 3000 : data.status === 'connected' ? 15000 : 18000);
+    if (!sseSource && !sseRetryTimer && sseFailures === 0) connectEvents();
+    nextPollAt = Date.now() + (sseConnected
+      ? (pending || data.retryAt ? 10000 : 30000)
+      : (pending || data.retryAt ? 3000 : data.status === 'connected' ? 15000 : 18000));
     updateConnection(data);
     const firstRender = $('workspace').hidden;
     $('workspace').hidden = false;
@@ -757,6 +829,7 @@ async function saveSettings({ silent = false } = {}) {
     const values = {
       recoverDeleted: $('recoveryMessages').checked,
       recoverDeletedStatus: $('recoveryStatuses').checked,
+      antiEdit: $('antiEdit')?.checked !== false,
       antiViewOnce: $('antiViewOnce').checked,
       antiViewOnceDm: $('antiViewOnceDm')?.checked !== false,
       antiViewOnceGroups: $('antiViewOnceGroups')?.checked !== false,
@@ -886,7 +959,11 @@ $('retry-session').addEventListener('click', async () => {
 });
 window.addEventListener('online', () => {
   if (!$('loading').hidden && !$('retry-auth').hidden) restoreAuthentication();
-  else if (!$('sync-warning').hidden || !$('retry-workspace').hidden) refresh();
+  else if (!$('dashboard').hidden) {
+    sseFailures = 0;
+    if (!sseSource) connectEvents();
+    if (!$('sync-warning').hidden || !$('retry-workspace').hidden) refresh();
+  }
 });
 $('retry-workspace').addEventListener('click', () => {
   $('retry-workspace').hidden = true;
@@ -950,7 +1027,7 @@ const settingKeys = {
   groupAI: 'groupChatAI', 'command-mode': 'mode',
 };
 for (const id of [
-  'recoveryMessages', 'recoveryStatuses', 'antiViewOnce', 'antiViewOnceDm', 'antiViewOnceGroups',
+  'recoveryMessages', 'recoveryStatuses', 'antiEdit', 'antiViewOnce', 'antiViewOnceDm', 'antiViewOnceGroups',
   'anticall', 'voiceNotes', 'voiceReplies', 'imageAI',
   'autoReply', 'autoStatusView', 'statusReact', 'antiTagStatus', 'groupAI',
   'groupAdminTools', 'antiLink', 'command-mode', 'presence', 'browserMode',
@@ -1002,10 +1079,13 @@ document.querySelectorAll('.persona-pill').forEach((pill) => {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && !$('dashboard').hidden) {
     notificationPollAt = 0;
+    sseFailures = 0;
+    if (!sseSource) connectEvents();
     if ($('device-panel').open) loadDevices();
     refresh();
   }
 });
+window.addEventListener('beforeunload', disconnectEvents);
 
 async function initContactAdmin() {
   const link = $('login-contact-admin');
@@ -1077,7 +1157,12 @@ $('password-form').addEventListener('submit', async event => {
     result.classList.remove('field-error');
     result.textContent = data.signInRequired ? 'Password changed. Sign in again.' : 'Password changed. Other browsers were signed out.';
     if (data.signInRequired) window.location.replace('/');
-    else if ($('device-panel').open) loadDevices();
+    else {
+      disconnectEvents();
+      sseFailures = 0;
+      refresh();
+      if ($('device-panel').open) loadDevices();
+    }
   } catch (error) { result.textContent = friendlyError(error); }
   finally { button.disabled = false; }
 });

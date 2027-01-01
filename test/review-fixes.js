@@ -653,6 +653,90 @@ function freePort() {
             // New session cookie works
             r = await req('GET', '/api/session', { headers: { Cookie: newCookie } });
             assert.strictEqual(r.status, 200);
+
+            // SSE auth & mismatched context guards
+            r = await req('GET', '/api/events');
+            assert.strictEqual(r.status, 401);
+            r = await req('GET', '/api/events?context=wrong-context', { headers: { Cookie: newCookie } });
+            assert.strictEqual(r.status, 401);
+
+            // Authenticated SSE stream receives connected, session (settings), notifications, and closes on logout
+            const csrfNew = await req('GET', '/api/csrf', { headers: { Cookie: newCookie } });
+            const newContext = csrfNew.json.context;
+            let sseBuf = '';
+            let sseClosed = false;
+            const sseRes = await new Promise((resolve, reject) => {
+                const sseReq = http.request(new URL('/api/events?context=' + encodeURIComponent(newContext), BASE), {
+                    method: 'GET',
+                    headers: { Cookie: newCookie }
+                }, res => {
+                    res.on('data', chunk => { sseBuf += String(chunk); });
+                    res.on('end', () => { sseClosed = true; });
+                    resolve(res);
+                });
+                sseReq.on('error', reject);
+                sseReq.end();
+            });
+            const waitForSse = async (pattern, ms = 3000) => {
+                const end = Date.now() + ms;
+                while (Date.now() < end) {
+                    if (pattern.test(sseBuf)) return true;
+                    await new Promise(res => setTimeout(res, 25));
+                }
+                return false;
+            };
+            assert.strictEqual(sseRes.statusCode, 200);
+            assert.match(String(sseRes.headers['content-type'] || ''), /^text\/event-stream/);
+            assert.strictEqual(sseRes.headers['x-accel-buffering'], 'no');
+            assert.ok(await waitForSse(/event: connected/), 'SSE must emit connected');
+
+            r = await req('PATCH', '/api/settings', {
+                headers: { 'Content-Type': 'application/json', Cookie: newCookie, 'X-CSRF-Token': newCsrf },
+                body: { antiEdit: false }
+            });
+            assert.strictEqual(r.status, 200);
+            assert.strictEqual(r.json.settings.antiEdit, false);
+            assert.ok(await waitForSse(/event: session/), 'PATCH /api/settings must emit session SSE event');
+
+            r = await req('POST', '/api/admin/notifications', {
+                headers: { 'Content-Type': 'application/json', Cookie: newCookie, 'X-CSRF-Token': newCsrf },
+                body: { title: 'Live Notice', message: 'Hello SSE', type: 'announcement', sendWhatsapp: false }
+            });
+            assert.strictEqual(r.status, 201);
+            assert.ok(await waitForSse(/event: notifications/), 'broadcast notification must emit notifications SSE event');
+
+            // Member account: admin restricts antiedit -> turns off & blocks re-enable with 403
+            let r3 = await req('GET', '/api/csrf');
+            let c3 = jar(r3), t3 = csrfOf(r3);
+            r3 = await req('POST', '/api/register', {
+                headers: { 'Content-Type': 'application/json', Cookie: c3, 'X-CSRF-Token': t3 },
+                body: { username: 'membertwo', password: 'Password123', invite: 'REG1' }
+            });
+            assert.strictEqual(r3.status, 201);
+            const m2Cookie = jar(r3), m2Csrf = csrfOf(r3);
+            r = await req('PATCH', '/api/admin/users/membertwo', {
+                headers: { 'Content-Type': 'application/json', Cookie: newCookie, 'X-CSRF-Token': newCsrf },
+                body: { permissions: { antiedit: false } }
+            });
+            assert.strictEqual(r.status, 200);
+            r = await req('PATCH', '/api/settings', {
+                headers: { 'Content-Type': 'application/json', Cookie: m2Cookie, 'X-CSRF-Token': m2Csrf },
+                body: { antiEdit: true }
+            });
+            assert.strictEqual(r.status, 403);
+            r = await req('GET', '/api/session', { headers: { Cookie: m2Cookie } });
+            assert.strictEqual(r.status, 200);
+            assert.strictEqual(r.json.settings.antiEdit, false);
+
+            // Logout closes the active SSE stream cleanly
+            r = await req('POST', '/api/logout', {
+                headers: { 'Content-Type': 'application/json', Cookie: newCookie, 'X-CSRF-Token': newCsrf },
+                body: {}
+            });
+            assert.strictEqual(r.status, 200);
+            const endWait = Date.now() + 3000;
+            while (!sseClosed && Date.now() < endWait) await new Promise(res => setTimeout(res, 25));
+            assert.strictEqual(sseClosed, true, 'logout must close open SSE streams immediately');
         } finally {
             child.kill('SIGTERM');
             await new Promise(r => setTimeout(r, 300));
@@ -872,7 +956,18 @@ function freePort() {
         assert.match(sent.at(-1).content.text, /restricted by your administrator/);
         await handler(mockSock, '.vv2', { key: { id: 'r2', remoteJid: groupA, fromMe: true }, message: { extendedTextMessage: { text: '.vv2', contextInfo: quoteCtx } } }, groupA);
         assert.match(sent.at(-1).content.text, /restricted by your administrator/);
-        assert.ok(updates.length >= 4);
+
+        // .antiedit toggle and admin restriction
+        userSettings.blockedFeatures = [];
+        userSettings.antiedit = true;
+        await handler(mockSock, '.antiedit off', { key: { id: 'ae1', remoteJid: ownerJid, fromMe: true }, message: { conversation: '.antiedit off' } }, ownerJid);
+        assert.strictEqual(userSettings.antiedit, false);
+        await handler(mockSock, '.antiedit on', { key: { id: 'ae2', remoteJid: ownerJid, fromMe: true }, message: { conversation: '.antiedit on' } }, ownerJid);
+        assert.strictEqual(userSettings.antiedit, true);
+        userSettings.blockedFeatures = ['antiedit'];
+        await handler(mockSock, '.antiedit on', { key: { id: 'ae3', remoteJid: ownerJid, fromMe: true }, message: { conversation: '.antiedit on' } }, ownerJid);
+        assert.match(sent.at(-1).content.text, /restricted by your administrator/);
+        assert.ok(updates.length >= 6);
     });
 
     fs.rmSync(temp, { recursive: true, force: true });

@@ -25,6 +25,7 @@ const { getGroqStatus } = require('./lib/groqAI');
 const { startKeepAlive } = require('./lib/keepalive');
 const { AuditLog } = require('./lib/audit');
 const { configureSecurity } = require('./lib/server/security');
+const { createEventHub } = require('./lib/server/event-hub');
 const { createWorkerManager } = require('./lib/server/worker-manager');
 const { registerAuthRoutes } = require('./lib/server/routes-auth');
 const { registerSettingsRoutes } = require('./lib/server/routes-settings');
@@ -35,6 +36,7 @@ const registerCompatApi = require('./lib/compat-api');
 const app = express();
 const port = process.env.PORT || 3000;
 const auditLog = new AuditLog({ file: path.join(SESSION_BASE, 'audit.log') });
+const eventHub = createEventHub();
 
 let shuttingDown = false;
 let keepAliveTimer = null;
@@ -56,7 +58,8 @@ const manager = createWorkerManager({
     SESSION_BASE,
     readDB,
     dbTransaction,
-    isShuttingDown: () => shuttingDown
+    isShuttingDown: () => shuttingDown,
+    eventHub
 });
 
 registerAuthRoutes(app, {
@@ -66,6 +69,7 @@ registerAuthRoutes(app, {
     instances: manager.instances,
     replacingWorkers: manager.replacingWorkers,
     auditLog,
+    eventHub,
     ...security
 });
 
@@ -80,6 +84,7 @@ const announcements = registerAdminRoutes(app, {
     stopUserBot: manager.stopUserBot,
     workerMemory: manager.workerMemory,
     auditLog,
+    eventHub,
     memUsage,
     ...security
 });
@@ -91,6 +96,7 @@ const { saveUserSettings } = registerSettingsRoutes(app, {
     startFromDashboard: manager.startFromDashboard,
     stopUserBot: manager.stopUserBot,
     auditLog,
+    eventHub,
     getAnnouncement: announcements.getAnnouncement,
     ...security
 });
@@ -111,8 +117,10 @@ registerCompatApi(app, {
     statusLimiter: security.statusLimiter,
     requireUser: security.requireUser,
     requireAdmin: security.requireAdmin,
+    sessionContext: security.sessionContext,
     ah: security.ah,
     auditLog,
+    eventHub,
     saveUserSettings,
     readAnnouncement: announcements.readAnnouncement,
     setAnnouncement: announcements.setAnnouncement,
@@ -147,6 +155,7 @@ function cleanup() {
     if (keepAliveController) { try { keepAliveController.stop(); } catch {} keepAliveController = null; }
     if (keepAliveTimer) clearInterval(keepAliveTimer);
     if (rentalTimer) clearInterval(rentalTimer);
+    try { eventHub.closeAll(); } catch {}
     if (mainServer) { try { mainServer.close(); } catch {} mainServer = null; }
     if (legacyServer) { try { legacyServer.close(); } catch {} legacyServer = null; }
     return manager.stopAll();

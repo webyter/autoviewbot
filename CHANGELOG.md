@@ -4,6 +4,27 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2]
+
+### Added
+- **Real-time dashboard updates (SSE)** — added authenticated `GET /api/events`
+  powered by `lib/server/event-hub.js` with per-user/global stream caps, 25s
+  heartbeats, Nginx `X-Accel-Buffering: no`, clean shutdown via
+  `eventHub.closeAll()`, instant reconnect/polling fallback in `public/app.js`
+  and `public/admin.js`, and immediate stream teardown on logout, password
+  change, suspension, or session revocation.
+- **Anti-Edit recovery** (`lib/worker/anti-edit.js`) — detects edited incoming
+  WhatsApp messages via `messages.update` and `messages.upsert`, merges caption
+  edits onto keyed media in `RecoveryCache`, deduplicates multi-path deliveries,
+  and sends before/after alerts privately to the owner. Wired across
+  `.antiedit on/off`, `.settings`, dashboard Protection toggle, admin feature
+  permissions, `PATCH /api/settings` (`antiEdit`), and backup export/import.
+
+### Fixed
+- **Keep Alive workflow** (`.github/workflows/keep-alive.yml`) — scheduled cron
+  runs now emit a `::notice::` and exit `0` when `SELF_URL` is unset, while
+  manual `workflow_dispatch` runs still fail clearly.
+
 ## [1.2.1]
 
 ### Added

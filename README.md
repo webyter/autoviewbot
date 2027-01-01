@@ -9,7 +9,8 @@ A lightweight multi-user WhatsApp automation platform with a web dashboard, QR l
 ## Features
 
 - **Auto Status & Reactions:** Automatically view statuses and react with emojis.
-- **Message Recovery:** Anti-delete and view-once media retrieval.
+- **Message Recovery:** Anti-delete, anti-edit (before/after text alerts), and view-once media retrieval.
+- **Real-Time Dashboard:** Live Server-Sent Events (`/api/events`) push status, QR, pairing codes, settings, and notifications instantaneously with automatic polling fallback.
 - **AI Integration (Groq):** Smart auto-reply, persona customization, and voice note transcription.
 - **Group Management:** Anti-link protection, admin tools, kick/promote, announcements, and polls.
 - **Multi-User Dashboard:** Web panel with QR or international phone-number pairing. A stop preserves credentials; an explicit admin unlink removes them. Pairing codes are not logged and have a local display expiration.
@@ -76,8 +77,8 @@ The **Administration** page also includes an **Audit log** viewer (`/api/admin/a
 
 ## Architecture
 
-- **`autoviewer.js`** — thin server entrypoint wiring `lib/server/` (`security`, `worker-manager`, `routes-auth`, `routes-settings`, `routes-admin`, `routes-health`) and `lib/compat-api.js`.
-- **`bot_worker.js`** — per-account WhatsApp worker delegating to `lib/worker/` (`socket-config`, `message-utils`, `anti-viewonce`, `anti-delete`, `status-handler`, `antilink`, `ai-handler`).
+- **`autoviewer.js`** — thin server entrypoint wiring `lib/server/` (`security`, `event-hub`, `worker-manager`, `routes-auth`, `routes-settings`, `routes-admin`, `routes-health`) and `lib/compat-api.js`.
+- **`bot_worker.js`** — per-account WhatsApp worker delegating to `lib/worker/` (`socket-config`, `message-utils`, `anti-viewonce`, `anti-delete`, `anti-edit`, `status-handler`, `antilink`, `ai-handler`).
 - **`public/`** — zero-build vanilla HTML/CSS/JS SPA using `baileys@7.3.1` on the backend and a CSP-safe Emerald & Slate design system with Light/Dark theme support.
 
 ## Common WhatsApp Commands
@@ -100,7 +101,7 @@ Ordinary replies appear in the chat where you sent the command. Settings, person
 
 To check routing, send `.ping` from the linked phone in a direct chat and a test group. Each should receive one response. Send `.settings` in the group and check that the details arrive privately. A server acknowledgment alone does not confirm delivery to a phone.
 
-- **Automation:** `.autostatus`, `.statusreact`, `.antidelete`, `.antivv` (`on/off`, `dm on/off`, `group on/off/reset`, `groups on/off`, `status`)
+- **Automation:** `.autostatus`, `.statusreact`, `.antidelete`, `.antiedit`, `.antivv` (`on/off`, `dm on/off`, `group on/off/reset`, `groups on/off`, `status`)
 - **AI Chat:** `.chatai on/off`, `.persona <text>`, `.voicenotes on/off`, `.voicereplies on/off`, `.imageai on/off`
 - **Tools:** `.vv`, `.vv2` (private), `.media`, `.save`, `.poll`
 - **Group Admin:** `.antilink on/off`, `.tagall`, `.mute`, `.kick`

@@ -186,6 +186,178 @@ async function t(name, fn) {
         const settingsText = replies[0].content.text;
         assert.ok(settingsText.includes('Anti-call'), 'settings must contain Anti-call');
         assert.ok(settingsText.includes('React emojis'), 'settings must contain React emojis');
+        assert.ok(settingsText.includes('Anti-Edit'), 'settings must contain Anti-Edit');
+    });
+
+    await t('anti-edit handles messages.update, chained edits, upsert dedup, caption merge, and skips', async () => {
+        const { extractEditPayload, handleAntiEdit } = require('../lib/worker/anti-edit');
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'av-edit-'));
+        const cache = new RecoveryCache({ file: path.join(dir, 'r.json') });
+        const msgStore = { get: id => cache.getMessage(id), has: id => !!cache.getMessage(id) };
+        const ownerJid = '15550000001@s.whatsapp.net';
+        const peerJid = '15550000002@s.whatsapp.net';
+        const groupJid = '120363000111222@g.us';
+        const sent = [];
+        const sock = { sendMessage: async (jid, content, opts) => sent.push({ jid, content, opts }) };
+        const editedAlerts = new Set();
+        const userSettings = { antiedit: true };
+        const baseArgs = {
+            sock, state: { creds: { me: { id: ownerJid } } }, userSettings, ownerJid,
+            jidNormalizedUser: j => j, msgStore, recoveryCache: cache, editedAlerts,
+            resolveAuthorJid: async (_s, k) => k.participant || k.remoteJid,
+            log: { log() {}, error() {} }
+        };
+
+        // Original text edit via messages.update
+        cache.putMessage('e1', { conversation: 'hello world' }, { id: 'e1', remoteJid: peerJid, fromMe: false });
+        const edit1 = extractEditPayload({
+            key: { id: 'e1', remoteJid: peerJid, fromMe: false },
+            update: { message: { editedMessage: { message: { conversation: 'hello edited 1' } } } }
+        });
+        assert.ok(edit1);
+        assert.strictEqual(await handleAntiEdit({ ...baseArgs, edit: edit1 }), true);
+        assert.strictEqual(sent.length, 1);
+        assert.strictEqual(sent[0].jid, ownerJid);
+        assert.match(sent[0].content.text, /hello world/);
+        assert.match(sent[0].content.text, /hello edited 1/);
+        assert.match(sent[0].content.text, /DM/);
+
+        // Dedup across messages.upsert (protocolMessage type 14) with same edited text
+        const dupUpsert = extractEditPayload({
+            key: { id: 'proto1', remoteJid: peerJid, fromMe: false },
+            rawMessage: {
+                editedMessage: {
+                    message: {
+                        protocolMessage: {
+                            type: 14,
+                            key: { id: 'e1', remoteJid: peerJid, fromMe: false },
+                            editedMessage: { conversation: 'hello edited 1' }
+                        }
+                    }
+                }
+            }
+        });
+        assert.ok(dupUpsert);
+        assert.strictEqual(await handleAntiEdit({ ...baseArgs, edit: dupUpsert }), false);
+        assert.strictEqual(sent.length, 1, 'duplicate edit across upsert+update must only alert once');
+
+        // Chained edit: Edit 1 -> Edit 2
+        const edit2 = extractEditPayload({
+            key: { id: 'e1', remoteJid: peerJid, fromMe: false },
+            update: { message: { editedMessage: { message: { extendedTextMessage: { text: 'hello edited 2' } } } } }
+        });
+        assert.strictEqual(await handleAntiEdit({ ...baseArgs, edit: edit2 }), true);
+        assert.strictEqual(sent.length, 2);
+        assert.match(sent[1].content.text, /hello edited 1/);
+        assert.match(sent[1].content.text, /hello edited 2/);
+
+        // Caption edit preserves cached mediaKey & directPath
+        cache.putMessage('img1', {
+            imageMessage: { mediaKey: Buffer.alloc(32, 7), directPath: '/v/t62/orig', mimetype: 'image/jpeg', caption: 'old cap' }
+        }, { id: 'img1', remoteJid: groupJid, participant: peerJid, fromMe: false });
+        const capEdit = extractEditPayload({
+            key: { id: 'img1', remoteJid: groupJid, participant: peerJid, fromMe: false },
+            update: { message: { editedMessage: { message: { imageMessage: { caption: 'new cap' } } } } }
+        });
+        assert.strictEqual(await handleAntiEdit({ ...baseArgs, edit: capEdit }), true);
+        const updatedImg = cache.getMessage('img1').message.imageMessage;
+        assert.strictEqual(updatedImg.caption, 'new cap');
+        assert.strictEqual(updatedImg.directPath, '/v/t62/orig');
+        assert.strictEqual(updatedImg.mediaKey.length, 32);
+        assert.match(sent[2].content.text, /Group/);
+        assert.match(sent[2].content.text, /old cap/);
+        assert.match(sent[2].content.text, /new cap/);
+
+        // Skips: disabled, fromMe, uncached, identical text
+        cache.putMessage('e2', { conversation: 'same' }, { id: 'e2', remoteJid: peerJid, fromMe: false });
+        assert.strictEqual(await handleAntiEdit({
+            ...baseArgs,
+            edit: extractEditPayload({ key: { id: 'e2', remoteJid: peerJid }, update: { message: { editedMessage: { message: { conversation: 'same' } } } } })
+        }), false);
+        assert.strictEqual(await handleAntiEdit({
+            ...baseArgs,
+            edit: extractEditPayload({ key: { id: 'missing', remoteJid: peerJid }, update: { message: { editedMessage: { message: { conversation: 'x' } } } } })
+        }), false);
+        cache.putMessage('mine', { conversation: 'a' }, { id: 'mine', remoteJid: peerJid, fromMe: true });
+        assert.strictEqual(await handleAntiEdit({
+            ...baseArgs,
+            edit: extractEditPayload({ key: { id: 'mine', remoteJid: peerJid, fromMe: true }, update: { message: { editedMessage: { message: { conversation: 'b' } } } } })
+        }), false);
+        userSettings.antiedit = false;
+        cache.putMessage('off1', { conversation: 'a' }, { id: 'off1', remoteJid: peerJid, fromMe: false });
+        assert.strictEqual(await handleAntiEdit({
+            ...baseArgs,
+            edit: extractEditPayload({ key: { id: 'off1', remoteJid: peerJid }, update: { message: { editedMessage: { message: { conversation: 'b' } } } } })
+        }), false);
+        assert.strictEqual(sent.length, 3);
+
+        cache.close({ discard: true });
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    await t('backup export/import preserves antiedit', () => {
+        const db = { alice: { antiedit: false }, bob: {} };
+        const exported = backup.exportUser(db, 'alice');
+        assert.strictEqual(exported.settings.antiedit, false);
+        backup.importUser(db, 'bob', exported);
+        assert.strictEqual(db.bob.antiedit, false);
+    });
+
+    await t('event hub enforces limits, delivers scoped events, excludes sessions, and closes cleanly', () => {
+        const { EventEmitter } = require('node:events');
+        const { createEventHub } = require('../lib/server/event-hub');
+        const makePair = () => {
+            const req = new EventEmitter();
+            const res = new EventEmitter();
+            res.headers = {};
+            res.chunks = [];
+            res.writableEnded = false;
+            res.destroyed = false;
+            res.status = code => { res.statusCode = code; return res; };
+            res.setHeader = (k, v) => { res.headers[k.toLowerCase()] = v; };
+            res.flushHeaders = () => {};
+            res.write = chunk => { res.chunks.push(String(chunk)); return true; };
+            res.end = () => { res.writableEnded = true; res.emit('close'); };
+            return { req, res };
+        };
+
+        const hub = createEventHub({ maxPerUser: 2, maxGlobal: 3, heartbeatMs: 0 });
+        const a1 = makePair(), a2 = makePair(), a3 = makePair(), b1 = makePair(), c1 = makePair();
+        assert.strictEqual(hub.subscribe(a1.req, a1.res, { username: 'alice', sessionId: 's1', isAdmin: false }), true);
+        assert.strictEqual(a1.res.headers['content-type'], 'text/event-stream; charset=utf-8');
+        assert.strictEqual(a1.res.headers['x-accel-buffering'], 'no');
+        assert.match(a1.res.chunks[0], /event: connected/);
+
+        assert.strictEqual(hub.subscribe(a2.req, a2.res, { username: 'alice', sessionId: 's2', isAdmin: false }), true);
+        // Third client for alice evicts oldest (a1)
+        assert.strictEqual(hub.subscribe(a3.req, a3.res, { username: 'alice', sessionId: 's3', isAdmin: false }), true);
+        assert.strictEqual(a1.res.writableEnded, true);
+        assert.strictEqual(hub.stats().total, 2);
+
+        // Global cap check (maxGlobal = 3)
+        assert.strictEqual(hub.subscribe(b1.req, b1.res, { username: 'bob', sessionId: 'sb', isAdmin: true }), true);
+        assert.strictEqual(hub.stats().total, 3);
+        assert.strictEqual(hub.subscribe(c1.req, c1.res, { username: 'carol', sessionId: 'sc', isAdmin: false }), false);
+
+        hub.notifyUser('alice', 'session', { reason: 'settings' }, { excludeSessionId: 's2' });
+        assert.strictEqual(a2.res.chunks.some(c => c.includes('event: session')), false);
+        assert.strictEqual(a3.res.chunks.some(c => c.includes('event: session')), true);
+
+        hub.notifyAdmins('admin', { reason: 'status' });
+        assert.strictEqual(b1.res.chunks.some(c => c.includes('event: admin')), true);
+        assert.strictEqual(a3.res.chunks.some(c => c.includes('event: admin')), false);
+
+        hub.notifyAll('notifications', { reason: 'announcement' });
+        assert.strictEqual(a2.res.chunks.some(c => c.includes('event: notifications')), true);
+        assert.strictEqual(b1.res.chunks.some(c => c.includes('event: notifications')), true);
+
+        hub.disconnectSession('s2');
+        assert.strictEqual(a2.res.writableEnded, true);
+        hub.disconnectUser('alice');
+        assert.strictEqual(a3.res.writableEnded, true);
+        hub.closeAll();
+        assert.strictEqual(b1.res.writableEnded, true);
+        assert.strictEqual(hub.stats().total, 0);
     });
 
     console.log(`\n${passed} passed, ${failed} failed`);
