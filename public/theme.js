@@ -2,7 +2,7 @@
 
 (function () {
   var STORAGE_KEY = 'av_theme';
-  var THEME_COLORS = { light: '#f6f8f7', dark: '#0b1014' };
+  var THEME_COLORS = { light: '#f4f7f5', dark: '#090e12' };
 
   function readTheme() {
     try {

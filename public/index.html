@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover">
-  <meta name="theme-color" content="#f6f8f7">
+  <meta name="theme-color" content="#f4f7f5">
   <meta name="description" content="Autoviewer — manage and automate your WhatsApp workspace.">
   <link rel="icon" type="image/svg+xml" href="/brand.svg">
   <title>Autoviewer — WhatsApp Workspace</title>
-  <script src="/theme.js?v=1"></script>
-  <link rel="stylesheet" href="/styles.css?v=13">
+  <script src="/theme.js?v=2"></script>
+  <link rel="stylesheet" href="/styles.css?v=14">
   <script src="/session-api.js?v=6" defer></script>
-  <script src="/app.js?v=13" defer></script>
+  <script src="/app.js?v=14" defer></script>
   <script src="/password-toggle.js?v=1" defer></script>
   <script src="/no-zoom.js?v=2" defer></script>
 </head>
@@ -60,6 +60,7 @@
         <span>Autoviewer</span>
       </a>
       <div class="header-actions">
+        <span id="save-indicator" class="save-indicator" aria-live="polite" hidden></span>
         <span id="status" class="status-chip" data-state="unknown" role="status" aria-live="polite" aria-atomic="true"><span class="status-dot"></span><span id="status-label">Checking</span></span>
         <button id="theme-toggle" class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">
           <svg class="icon-svg icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
@@ -193,7 +194,10 @@
       <div id="notifications-wrap" class="notifications-wrap" hidden aria-live="polite"></div>
 
       <section class="block settings-block" id="protection-section">
-        <h2 class="block-title">Protection</h2>
+        <div class="block-head">
+          <h2 class="block-title">Protection</h2>
+          <span id="protection-count" class="section-pill" aria-live="polite"></span>
+        </div>
         <p class="block-intro">Manage message recovery and incoming calls.</p>
         <div class="rows">
           <div class="row">
@@ -233,7 +237,10 @@
       </section>
 
       <section class="block settings-block" id="automation-section">
-        <h2 class="block-title">Automation</h2>
+        <div class="block-head">
+          <h2 class="block-title">Automation</h2>
+          <span id="automation-count" class="section-pill" aria-live="polite"></span>
+        </div>
         <p class="block-intro">Control automatic replies, status views and reactions.</p>
         <div class="rows">
           <div class="row">
@@ -298,7 +305,10 @@
       </section>
 
       <section class="block settings-block" id="groups-section">
-        <h2 class="block-title">Groups</h2>
+        <div class="block-head">
+          <h2 class="block-title">Groups</h2>
+          <span id="groups-count" class="section-pill" aria-live="polite"></span>
+        </div>
         <p class="block-intro">Keep your groups in good shape.</p>
         <div class="rows">
           <div class="row">

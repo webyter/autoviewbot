@@ -62,9 +62,22 @@ function show(message, isError = false) {
   toastTimer = setTimeout(() => toast.classList.remove('visible'), 3600);
 }
 
+let saveIndicatorTimer;
 function saveStatus(text, failed = false) {
   $('save-status').textContent = text;
   $('save-status').classList.toggle('error', failed);
+  const pill = $('save-indicator');
+  if (!pill) return;
+  clearTimeout(saveIndicatorTimer);
+  pill.textContent = text;
+  pill.classList.toggle('error', failed);
+  pill.classList.toggle('saved', /^Saved\b/.test(text) && !failed);
+  pill.hidden = !text;
+  if (/^Saved\b/.test(text) && !failed) {
+    saveIndicatorTimer = setTimeout(() => {
+      if (pill.textContent === text) pill.hidden = true;
+    }, 2200);
+  }
 }
 
 function markDirty() {
@@ -165,6 +178,10 @@ function disconnectEvents() {
   clearTimeout(realtimeRefreshTimer);
   realtimeRefreshTimer = null;
   sseConnected = false;
+  if ($('status')) {
+    $('status').dataset.live = 'false';
+    $('status').title = '';
+  }
   if (sseSource) {
     sseSource.close();
     sseSource = null;
@@ -189,6 +206,10 @@ function connectEvents() {
     if (sseSource !== es) return;
     sseConnected = true;
     sseFailures = 0;
+    if ($('status')) {
+      $('status').dataset.live = 'true';
+      $('status').title = 'Live updates active';
+    }
   };
   es.addEventListener('open', markOpen);
   es.addEventListener('connected', markOpen);
@@ -204,6 +225,10 @@ function connectEvents() {
   es.onerror = () => {
     if (sseSource !== es) return;
     sseConnected = false;
+    if ($('status')) {
+      $('status').dataset.live = 'false';
+      $('status').title = '';
+    }
     es.close();
     sseSource = null;
     sseFailures += 1;
@@ -504,8 +529,24 @@ function applySettings(settings = {}) {
   $('commandPrefix').value = settings.commandPrefix || '.';
   $('aiPersona').value = settings.aiSystemPrompt || '';
   if (typeof syncLists === 'function') syncLists(settings);
+  updateSectionCounts();
   const saveButton = document.getElementById('save-settings');
   if (saveButton) saveButton.disabled = true;
+}
+
+const SECTION_TOGGLES = {
+  'protection-count': ['recoveryMessages', 'recoveryStatuses', 'antiEdit', 'antiViewOnce', 'anticall'],
+  'automation-count': ['autoReply', 'voiceNotes', 'voiceReplies', 'imageAI', 'autoStatusView', 'statusReact', 'groupAI'],
+  'groups-count': ['groupAdminTools', 'antiLink', 'antiTagStatus'],
+};
+function updateSectionCounts() {
+  for (const [id, controls] of Object.entries(SECTION_TOGGLES)) {
+    const el = $(id);
+    if (!el) continue;
+    const on = controls.filter(cid => $(cid)?.checked).length;
+    el.textContent = on + ' / ' + controls.length + ' on';
+    el.classList.toggle('has-active', on > 0);
+  }
 }
 
 function clearQr() {
@@ -1033,7 +1074,10 @@ for (const id of [
   'autoReply', 'autoStatusView', 'statusReact', 'antiTagStatus', 'groupAI',
   'groupAdminTools', 'antiLink', 'command-mode', 'presence', 'browserMode',
 ]) {
-  $(id)?.addEventListener('change', () => queueAutoSave(settingKeys[id] || id, 250));
+  $(id)?.addEventListener('change', () => {
+    updateSectionCounts();
+    queueAutoSave(settingKeys[id] || id, 250);
+  });
 }
 $('antiViewOnce').addEventListener('change', updateAntiVVControls);
 function updateReactionControls() {
