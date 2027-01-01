@@ -71,6 +71,23 @@ function extractExternalScripts(html) {
             assert.ok(/src="\/no-zoom\.js/.test(html), 'missing /no-zoom.js');
         });
     }
+    t('brand.svg is valid CSP-safe SVG', () => {
+        const svg = fs.readFileSync(path.join(ROOT, 'public', 'brand.svg'), 'utf8');
+        assert.ok(/<svg\b/.test(svg), 'missing <svg>');
+        assert.ok(/viewBox="0 0 48 48"/.test(svg), 'missing viewBox="0 0 48 48"');
+        assert.ok(!/<style\b/i.test(svg), 'brand.svg must not contain <style> tags');
+    });
+    t('styles.css blocks pinch zoom via touch-action', () => {
+        const css = fs.readFileSync(path.join(ROOT, 'public', 'styles.css'), 'utf8');
+        assert.ok(/touch-action:\s*pan-x pan-y/.test(css), 'missing touch-action: pan-x pan-y');
+        assert.ok(!/touch-action:\s*manipulation/.test(css), 'must not use touch-action: manipulation');
+    });
+    t('no-zoom.js covers gesture, touch, wheel, and visualViewport', () => {
+        const js = fs.readFileSync(path.join(ROOT, 'public', 'no-zoom.js'), 'utf8');
+        for (const token of ['gesturestart', 'touchmove', 'wheel', 'visualViewport']) {
+            assert.ok(js.includes(token), `no-zoom.js missing ${token}`);
+        }
+    });
 
     const PORT = await freePort();
     const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'av-page-'));

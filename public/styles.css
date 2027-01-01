@@ -151,12 +151,14 @@ html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   max-width: 100%;
+  overflow-x: clip;
   touch-action: pan-x pan-y;
 }
 body {
   margin: 0;
   min-height: 100vh;
   max-width: 100%;
+  overflow-x: clip;
   overscroll-behavior-x: none;
   touch-action: pan-x pan-y;
   color: var(--text);
@@ -169,8 +171,8 @@ body {
   transition: background-color 0.22s ease, color 0.22s ease;
 }
 
-button, input, textarea, select, a, .button, .switch, .switch-track, .persona-pill, .scope-pill, .header-link, .modal-close {
-  touch-action: manipulation;
+button, input, textarea, select, a, label, summary, .button, .switch, .switch-track, .persona-pill, .scope-pill, .header-link, .modal-close, .block, .row, .auth-card, .settings-card {
+  touch-action: pan-x pan-y;
 }
 ::selection { background: var(--accent-soft-hover); color: var(--text-strong); }
 [hidden] { display: none !important; }
@@ -223,10 +225,12 @@ code {
 }
 .brand:hover { opacity: 0.88; }
 .brand-mark {
+  display: block;
+  flex-shrink: 0;
   width: 32px;
   height: 32px;
   border-radius: 9px;
-  box-shadow: var(--shadow-sm);
+  filter: drop-shadow(0 2px 5px rgba(5, 150, 105, 0.24));
 }
 
 .theme-toggle {
@@ -1647,8 +1651,8 @@ details[open] > .disclosure-summary::after,
   .admin-invite-controls .button { grid-column: 1 / -1; }
   .admin-user-card .admin-user-details { width: 100%; }
 }
-@media (pointer: coarse), (max-width: 1024px) {
-  input, select, textarea, .text-input, .row-input, .auth-fields input, .admin-textarea, .modal-card input {
+@media (pointer: coarse), (any-pointer: coarse), (hover: none), (max-width: 1024px) {
+  input, select, textarea, .text-input, .row-input, .row-select, .auth-fields input, .admin-textarea, .modal-card input {
     font-size: 16px !important;
   }
 }
