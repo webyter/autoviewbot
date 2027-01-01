@@ -576,16 +576,20 @@ function freePort() {
             });
             assert.strictEqual(r.status, 400);
 
-            // Device identity switching via PATCH /api/settings + backup export excludes secrets
+            // Device identity + Anti-ViewOnce DM/Group scopes via PATCH /api/settings + backup export excludes secrets
             r = await req('PATCH', '/api/settings', {
                 headers: { 'Content-Type': 'application/json', Cookie: oldCookie, 'X-CSRF-Token': oldCsrf },
-                body: { browserMode: 'web' }
+                body: { browserMode: 'web', antiViewOnceDm: false, antiViewOnceGroups: false }
             });
             assert.strictEqual(r.status, 200);
             assert.strictEqual(r.json.settings.browserMode, 'web');
+            assert.strictEqual(r.json.settings.antiViewOnceDm, false);
+            assert.strictEqual(r.json.settings.antiViewOnceGroups, false);
             r = await req('GET', '/api/backup/export', { headers: { Cookie: oldCookie } });
             assert.strictEqual(r.status, 200);
             assert.strictEqual(r.json.settings.browserMode, 'web');
+            assert.strictEqual(r.json.settings.antivvDm, false);
+            assert.strictEqual(r.json.settings.antivvGroups, false);
             assert.strictEqual('password' in r.json.settings, false);
             assert.strictEqual('isAdmin' in r.json.settings, false);
             assert.strictEqual('createdAt' in r.json.settings, false);
@@ -597,10 +601,12 @@ function freePort() {
             assert.ok(r.json.applied > 0);
             r = await req('PATCH', '/api/settings', {
                 headers: { 'Content-Type': 'application/json', Cookie: oldCookie, 'X-CSRF-Token': oldCsrf },
-                body: { browserMode: 'android' }
+                body: { browserMode: 'android', antiViewOnceDm: true, antiViewOnceGroups: true }
             });
             assert.strictEqual(r.status, 200);
             assert.strictEqual(r.json.settings.browserMode, 'android');
+            assert.strictEqual(r.json.settings.antiViewOnceDm, true);
+            assert.strictEqual(r.json.settings.antiViewOnceGroups, true);
 
             // Register second user, restrict a feature, then promote to admin -> blockedFeatures cleared
             let r2 = await req('GET', '/api/csrf');
@@ -745,6 +751,128 @@ function freePort() {
             if (prevMode === undefined) delete process.env.WA_BROWSER_MODE; else process.env.WA_BROWSER_MODE = prevMode;
             if (prevSess === undefined) delete process.env.SESSION_DIR; else process.env.SESSION_DIR = prevSess;
         }
+    });
+
+    await test('antivv DM/group/per-group scopes, .vv2/.pvv/.rvo private reveal, and emoji view-once shortcut', async () => {
+        const { handleAntiViewOnce, shouldAutoRevealViewOnce } = require('../lib/worker/anti-viewonce');
+        const makeHandleOwnerCommand = require('../commands');
+        const ownerJid = '15550000001@s.whatsapp.net';
+        const peerJid = '15550000002@s.whatsapp.net';
+        const groupA = '120363000111111@g.us';
+        const groupB = '120363000222222@g.us';
+
+        // Scope matrix
+        assert.strictEqual(shouldAutoRevealViewOnce(peerJid, { antivv: true, antivvDm: false }), false);
+        assert.strictEqual(shouldAutoRevealViewOnce(peerJid, { antivv: true, antivvDm: true }), true);
+        assert.strictEqual(shouldAutoRevealViewOnce(groupA, { antivv: true, antivvGroups: false, antivvGroupOverrides: { [groupA]: true } }), true);
+        assert.strictEqual(shouldAutoRevealViewOnce(groupB, { antivv: true, antivvGroups: false, antivvGroupOverrides: { [groupA]: true } }), false);
+        assert.strictEqual(shouldAutoRevealViewOnce(groupA, { antivv: true, antivvGroups: true, antivvGroupOverrides: { [groupA]: false } }), false);
+        assert.strictEqual(shouldAutoRevealViewOnce(groupB, { antivv: true, antivvGroups: true, antivvGroupOverrides: { [groupA]: false } }), true);
+
+        const avvSent = [];
+        const mockAvvSock = { sendMessage: async (jid, content) => avvSent.push({ jid, content }) };
+        await handleAntiViewOnce({
+            sock: mockAvvSock,
+            m: { key: { id: 'skip-dm', remoteJid: peerJid, fromMe: false, isViewOnce: true }, message: {} },
+            jid: peerJid, rawMessage: null, state: { creds: { me: { id: ownerJid } } },
+            userSettings: { antivv: true, antivvDm: false }, ownerJid,
+            jidNormalizedUser: j => j, resolveAuthorJid: async () => peerJid,
+            acceptAntiVV: () => true, acceptAntiVVNotice: () => true,
+            loadBaileys: async () => ({}), log: { log() {}, warn() {}, error() {} }
+        });
+        assert.strictEqual(avvSent.length, 0, 'antivvDm:false must suppress DM auto-reveal');
+
+        await handleAntiViewOnce({
+            sock: mockAvvSock,
+            m: { key: { id: 'allow-grp-a', remoteJid: groupA, participant: peerJid, fromMe: false, isViewOnce: true }, message: {} },
+            jid: groupA, rawMessage: null, state: { creds: { me: { id: ownerJid } } },
+            userSettings: { antivv: true, antivvGroups: false, antivvGroupOverrides: { [groupA]: true } }, ownerJid,
+            jidNormalizedUser: j => j, resolveAuthorJid: async () => peerJid,
+            acceptAntiVV: () => true, acceptAntiVVNotice: () => true,
+            loadBaileys: async () => ({}), log: { log() {}, warn() {}, error() {} }
+        });
+        assert.strictEqual(avvSent.length, 1, 'per-group override true must allow auto-reveal when groups default is false');
+
+        // .antivv subcommands, .vv vs .vv2/.pvv/.rvo, and owner single-emoji shortcut
+        const userSettings = { antivv: true, antivvDm: true, antivvGroups: true, antivvGroupOverrides: {}, mode: 'public', admins: [] };
+        const msgStore = new Map();
+        const voKey = { id: 'vo-grp-msg', remoteJid: groupA, participant: peerJid, fromMe: false, isViewOnce: true };
+        const voMsg = { imageMessage: { directPath: '/v/t62/img', mediaKey: Buffer.alloc(32, 5), caption: 'peek' } };
+        msgStore.set(voKey.id, { key: voKey, message: voMsg });
+        const normKey = { id: 'norm-grp-msg', remoteJid: groupA, participant: peerJid, fromMe: false };
+        msgStore.set(normKey.id, { key: normKey, message: { conversation: 'plain text' } });
+
+        const sent = [];
+        const updates = [];
+        const mockSock = {
+            user: { id: ownerJid },
+            sendMessage: async (jid, content) => sent.push({ jid, content })
+        };
+        const handler = makeHandleOwnerCommand({
+            userSettings,
+            persistSettings: async changes => { updates.push(changes); return true; },
+            sendToParent: () => {},
+            loadBaileys: async () => ({
+                jidNormalizedUser: j => j,
+                isLidUser: () => false,
+                isPnUser: () => true,
+                downloadContentFromMessage: async () => Readable.from([Buffer.from('image-bytes')])
+            }),
+            getCurrentSocket: () => mockSock,
+            getStatusStore: () => new Map(),
+            getMsgStore: () => msgStore,
+            getOwnerJid: () => ownerJid,
+            clearHistory: () => {},
+            historyKey: id => id
+        });
+
+        await handler(mockSock, '.antivv dm off', { key: { id: 'c1', remoteJid: ownerJid, fromMe: true }, message: { conversation: '.antivv dm off' } }, ownerJid);
+        assert.strictEqual(userSettings.antivvDm, false);
+        await handler(mockSock, '.antivv groups off', { key: { id: 'c2', remoteJid: ownerJid, fromMe: true }, message: { conversation: '.antivv groups off' } }, ownerJid);
+        assert.strictEqual(userSettings.antivvGroups, false);
+        await handler(mockSock, '.antivv group on', { key: { id: 'c3', remoteJid: groupA, fromMe: true }, message: { conversation: '.antivv group on' } }, groupA);
+        assert.deepStrictEqual(userSettings.antivvGroupOverrides, { [groupA]: true });
+        await handler(mockSock, '.antivv status', { key: { id: 'c4', remoteJid: groupA, fromMe: true }, message: { conversation: '.antivv status' } }, groupA);
+        assert.match(sent.at(-1).content.text, /custom/i);
+        await handler(mockSock, '.antivv group reset', { key: { id: 'c5', remoteJid: groupA, fromMe: true }, message: { conversation: '.antivv group reset' } }, groupA);
+        assert.deepStrictEqual(userSettings.antivvGroupOverrides, {});
+
+        // .vv in group posts to group; .vv2/.pvv/.rvo post privately to ownerJid
+        sent.length = 0;
+        const quoteCtx = { stanzaId: voKey.id, participant: peerJid };
+        await handler(mockSock, '.vv', { key: { id: 'v1', remoteJid: groupA, fromMe: true }, message: { extendedTextMessage: { text: '.vv', contextInfo: quoteCtx } } }, groupA);
+        assert.strictEqual(sent.at(-1).jid, groupA, '.vv in group must post in group');
+        for (const alias of ['.vv2', '.pvv', '.rvo']) {
+            await handler(mockSock, alias, { key: { id: 'v-' + alias, remoteJid: groupA, fromMe: true }, message: { extendedTextMessage: { text: alias, contextInfo: quoteCtx } } }, groupA);
+            assert.strictEqual(sent.at(-1).jid, ownerJid, `${alias} must reveal privately to ownerJid`);
+        }
+
+        // Owner single-emoji reply to view-once -> private reveal
+        sent.length = 0;
+        const emojiVo = await handler(mockSock, '👀', { key: { id: 'e1', remoteJid: groupA, fromMe: true }, message: { extendedTextMessage: { text: '👀', contextInfo: quoteCtx } } }, groupA);
+        assert.strictEqual(emojiVo, true);
+        assert.strictEqual(sent.length, 1);
+        assert.strictEqual(sent[0].jid, ownerJid);
+        assert.match(sent[0].content.caption, /peek/);
+
+        // Owner emoji reply to normal message -> ignored
+        sent.length = 0;
+        const emojiNorm = await handler(mockSock, '👀', { key: { id: 'e2', remoteJid: groupA, fromMe: true }, message: { extendedTextMessage: { text: '👀', contextInfo: { stanzaId: normKey.id, participant: peerJid } } } }, groupA);
+        assert.strictEqual(emojiNorm, false);
+        assert.strictEqual(sent.length, 0);
+
+        // Non-owner emoji reply to view-once -> ignored
+        const nonOwnerEmoji = await handler(mockSock, '👀', { key: { id: 'e3', remoteJid: groupA, participant: peerJid, fromMe: false }, message: { extendedTextMessage: { text: '👀', contextInfo: quoteCtx } } }, groupA);
+        assert.strictEqual(nonOwnerEmoji, false);
+        assert.strictEqual(sent.length, 0);
+
+        // Admin restriction blocks .antivv and .vv2
+        userSettings.blockedFeatures = ['antivv'];
+        await handler(mockSock, '.antivv on', { key: { id: 'r1', remoteJid: ownerJid, fromMe: true }, message: { conversation: '.antivv on' } }, ownerJid);
+        assert.match(sent.at(-1).content.text, /restricted by your administrator/);
+        await handler(mockSock, '.vv2', { key: { id: 'r2', remoteJid: groupA, fromMe: true }, message: { extendedTextMessage: { text: '.vv2', contextInfo: quoteCtx } } }, groupA);
+        assert.match(sent.at(-1).content.text, /restricted by your administrator/);
+        assert.ok(updates.length >= 4);
     });
 
     fs.rmSync(temp, { recursive: true, force: true });

@@ -358,6 +358,15 @@ const permissionControls = {
   autostatus:'autoStatusView', statusReact:'statusReact', anticall:'anticall', antilink:'antiLink',
   groupAdmin:'groupAdminTools', antiTagStatus:'antiTagStatus', antivv:'antiViewOnce'
 };
+function updateAntiVVControls() {
+  const on = $('antiViewOnce').checked && !connection.blockedFeatures?.includes('antivv');
+  for (const id of ['antiViewOnceDm', 'antiViewOnceGroups']) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = !on;
+    el.closest('.row')?.classList.toggle('row-disabled', !on);
+  }
+}
 function applyPermissions() {
   const blocked = new Set(connection.blockedFeatures || []);
   for (const [key,id] of Object.entries(permissionControls)) {
@@ -375,6 +384,11 @@ function applyPermissions() {
       label.append(hint);
     } else if (!denied) label.querySelector('.policy-note')?.remove();
   }
+  if (blocked.has('antivv')) {
+    if ($('antiViewOnceDm')) $('antiViewOnceDm').checked = false;
+    if ($('antiViewOnceGroups')) $('antiViewOnceGroups').checked = false;
+  }
+  updateAntiVVControls();
   const publicMode = $('command-mode').querySelector('[value=public]');
   publicMode.disabled = blocked.has('publicCommands');
   publicMode.textContent = publicMode.disabled ? 'Public · Managed by admin' : 'Public · Everyone';
@@ -383,6 +397,9 @@ function applySettings(settings = {}) {
   $('recoveryMessages').checked = settings.recoverDeleted === true;
   $('recoveryStatuses').checked = settings.recoverDeletedStatus === true;
   $('antiViewOnce').checked = settings.antiViewOnce !== false;
+  if ($('antiViewOnceDm')) $('antiViewOnceDm').checked = settings.antiViewOnceDm !== false;
+  if ($('antiViewOnceGroups')) $('antiViewOnceGroups').checked = settings.antiViewOnceGroups !== false;
+  updateAntiVVControls();
   $('anticall').checked = settings.anticall === true;
   const autoReplyActive = (settings.autoReply ?? settings.chatAI) === true;
   $('autoReply').checked = autoReplyActive;
@@ -741,6 +758,8 @@ async function saveSettings({ silent = false } = {}) {
       recoverDeleted: $('recoveryMessages').checked,
       recoverDeletedStatus: $('recoveryStatuses').checked,
       antiViewOnce: $('antiViewOnce').checked,
+      antiViewOnceDm: $('antiViewOnceDm')?.checked !== false,
+      antiViewOnceGroups: $('antiViewOnceGroups')?.checked !== false,
       anticall: $('anticall').checked,
       voiceNotes: $('voiceNotes').checked,
       voiceReplies: $('voiceReplies').checked,
@@ -817,6 +836,10 @@ async function saveSettings({ silent = false } = {}) {
         for (const key of connection.blockedFeatures) {
           const control = permissionControls[key];
           if (control) edits.delete(settingKeys[control] || control);
+          if (key === 'antivv') {
+            edits.delete('antiViewOnceDm');
+            edits.delete('antiViewOnceGroups');
+          }
           if (key === 'publicCommands') edits.delete('mode');
         }
         settingsDirty = edits.size > 0;
@@ -825,6 +848,7 @@ async function saveSettings({ silent = false } = {}) {
           applyPermissions();
           updateAIControls();
           updateReactionControls();
+          updateAntiVVControls();
           if (connection.blockedFeatures.includes('publicCommands')) $('command-mode').value = latest.settings.mode;
           if (connection.blockedFeatures.includes('antilink') || !$('groupAdminTools').checked) $('antiLink').disabled = true;
         }
@@ -926,12 +950,14 @@ const settingKeys = {
   groupAI: 'groupChatAI', 'command-mode': 'mode',
 };
 for (const id of [
-  'recoveryMessages', 'recoveryStatuses', 'antiViewOnce', 'anticall', 'voiceNotes', 'voiceReplies', 'imageAI',
+  'recoveryMessages', 'recoveryStatuses', 'antiViewOnce', 'antiViewOnceDm', 'antiViewOnceGroups',
+  'anticall', 'voiceNotes', 'voiceReplies', 'imageAI',
   'autoReply', 'autoStatusView', 'statusReact', 'antiTagStatus', 'groupAI',
   'groupAdminTools', 'antiLink', 'command-mode', 'presence', 'browserMode',
 ]) {
   $(id)?.addEventListener('change', () => queueAutoSave(settingKeys[id] || id, 250));
 }
+$('antiViewOnce').addEventListener('change', updateAntiVVControls);
 function updateReactionControls() {
   const enabled = $('autoStatusView').checked && !connection.blockedFeatures?.includes('statusReact');
   $('statusReact').disabled = !enabled;

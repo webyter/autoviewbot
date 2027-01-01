@@ -9,7 +9,8 @@
 // (chatai→autoreply, antidelete→antideleteMsg).
 
 const { phoneNumber, samePhone } = require('./lib/command-access');
-const { parseCommand, commandContent, validPrefix, parseEmojis } = require('./lib/command-parser');
+const { parseCommand, commandContent, validPrefix, parseEmojis, isSingleEmoji } = require('./lib/command-parser');
+const { isViewOnceTarget } = require('./lib/worker/anti-viewonce');
 
 
 const isStatusPost = require('./lib/status-post');
@@ -217,22 +218,10 @@ const fmtMs = (ms) => ms == null ? '`—`' : '`' + ms + ' ms`';
 const onOff = (v) => v ? 'ON ✅' : 'OFF ❌';
 
 async function handleOwnerCommand(sock, body, m, jid, fail = () => {}) {
-    const parsed = parseCommand(body, userSettings.commandPrefix);
-    if (!parsed || !m?.key || !jid) return false;
-    const { cmd, parts, bodyClean } = parsed;
+    if (!m?.key || !jid) return false;
     const prefix = userSettings.commandPrefix || '.';
     const { context } = commandContent(m.message);
     const isOwner = m.key.fromMe === true;
-    const entry = resolveCommand(parsed, context, prefix);
-    if (!entry) return false;
-    if (!isOwner && (userSettings.mode === 'self' || entry?.access === 'owner')) return false;
-
-    const { jidNormalizedUser } = await loadBaileys();
-    const adminList = Array.isArray(userSettings.admins) ? userSettings.admins : [];
-    const senderNum = !isOwner && adminList.length ? await senderNumber(m, jid) : '';
-    const listedAdmin = !isOwner && adminList.some(n => numMatch(senderNum, n));
-    const actor = { isOwner, listedAdmin, mode: userSettings.mode, blockedFeatures: userSettings.blockedFeatures };
-    if (!allowed(entry, actor)) return false;
 
     // A stanza ID alone does not identify a chat. Never reuse another
     // conversation's cached payload when resolving a quoted command.
@@ -244,6 +233,26 @@ async function handleOwnerCommand(sock, body, m, jid, fail = () => {}) {
         if (source !== jid && (!m.key.remoteJidAlt || source !== m.key.remoteJidAlt || jid.endsWith('@g.us'))) return null;
         return original;
     }
+
+    let parsed = parseCommand(body, userSettings.commandPrefix);
+    if (!parsed && isOwner && isSingleEmoji(body) && (context.stanzaId || context.quotedMessage)) {
+        const cached = context.stanzaId ? cachedQuote(context.stanzaId) : null;
+        if (isViewOnceTarget(context.quotedMessage, cached)) {
+            parsed = { cmd: 'vv2', parts: [], bodyClean: 'vv2', prefix };
+        }
+    }
+    if (!parsed) return false;
+    const { cmd, parts, bodyClean } = parsed;
+    const entry = resolveCommand(parsed, context, prefix);
+    if (!entry) return false;
+    if (!isOwner && (userSettings.mode === 'self' || entry?.access === 'owner')) return false;
+
+    const { jidNormalizedUser } = await loadBaileys();
+    const adminList = Array.isArray(userSettings.admins) ? userSettings.admins : [];
+    const senderNum = !isOwner && adminList.length ? await senderNumber(m, jid) : '';
+    const listedAdmin = !isOwner && adminList.some(n => numMatch(senderNum, n));
+    const actor = { isOwner, listedAdmin, mode: userSettings.mode, blockedFeatures: userSettings.blockedFeatures };
+    if (!allowed(entry, actor)) return false;
 
     function send(to, content, options) {
         const styled = commandContentStyle(content, entry.name, sectionIcon(entry.section));

@@ -96,13 +96,13 @@ Existing self-mode accounts with listed admins move to Private when loaded. Sele
 
 The menu uses the command registry and your configured prefix. General public menus omit moderation commands. Group tools check current membership and roles when called.
 
-Ordinary replies appear in the chat where you sent the command. Settings, persona and number lists are sent privately. In a group, a successful `.vv` can post media to everyone there. Only test with media you have permission to share. WhatsApp may withhold media from linked devices.
+Ordinary replies appear in the chat where you sent the command. Settings, persona and number lists are sent privately. In a group, a successful `.vv` can post media to everyone there; use `.vv2` (aliases `.pvv`, `.rvo`) or reply with a single emoji (such as `👀`) as the owner to reveal privately to your self-chat. Only test with media you have permission to share. WhatsApp may withhold media from linked devices.
 
 To check routing, send `.ping` from the linked phone in a direct chat and a test group. Each should receive one response. Send `.settings` in the group and check that the details arrive privately. A server acknowledgment alone does not confirm delivery to a phone.
 
-- **Automation:** `.autostatus`, `.statusreact`, `.antidelete`, `.antivv`
+- **Automation:** `.autostatus`, `.statusreact`, `.antidelete`, `.antivv` (`on/off`, `dm on/off`, `group on/off/reset`, `groups on/off`, `status`)
 - **AI Chat:** `.chatai on/off`, `.persona <text>`, `.voicenotes on/off`, `.voicereplies on/off`, `.imageai on/off`
-- **Tools:** `.vv`, `.media`, `.save`, `.poll`
+- **Tools:** `.vv`, `.vv2` (private), `.media`, `.save`, `.poll`
 - **Group Admin:** `.antilink on/off`, `.tagall`, `.mute`, `.kick`
 
 ---

@@ -13,7 +13,7 @@ const https = require('https');
 const crypto = require('node:crypto');
 const { RecoveryCache } = require('./lib/store');
 const makeHandleOwnerCommand = require('./commands');
-const { commandContent, parseCommand, commandDeduper, hasCommandPrefix } = require('./lib/command-parser');
+const { commandContent, parseCommand, commandDeduper, hasCommandPrefix, isSingleEmoji } = require('./lib/command-parser');
 const { resolveCommand } = require('./lib/command-registry');
 const { commandContentStyle } = require('./lib/command-style');
 const { createGroqAI } = require('./lib/groqAI');
@@ -22,7 +22,7 @@ const { WORKER_SETTINGS_KEYS: SETTINGS_KEYS, DEFAULT_REACTIONS, workerSettingsPa
 const copyNForward = require('./lib/forward');
 const { resolveBrowserMode, resolveBrowserTuple, isAndroidBrowser, requestAndroidCompanionPairingCode } = require('./lib/worker/socket-config');
 const { unwrapContent, createAuthorResolver, prepareRecoveredContent, filterAppendBatch } = require('./lib/worker/message-utils');
-const { handleAntiViewOnce } = require('./lib/worker/anti-viewonce');
+const { handleAntiViewOnce, findViewOnce, isViewOnceTarget } = require('./lib/worker/anti-viewonce');
 const { handleAntiDelete } = require('./lib/worker/anti-delete');
 const { markStatusAsViewed, handleStatusAutomation, handleStatusHistorySync } = require('./lib/worker/status-handler');
 const { handleAntiLink } = require('./lib/worker/antilink');
@@ -119,6 +119,9 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
         statusReact: true,
         antiTagStatus: false,
         antivv: true,
+        antivvDm: true,
+        antivvGroups: true,
+        antivvGroupOverrides: {},
         antilink: false,
         groupAdmin: false,
         groupChatAI: false,
@@ -682,6 +685,15 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
         sock.ev.on('messages.update', updates => {
             if (shuttingDown || sock !== currentSocket || !Array.isArray(updates)) return;
             activity.receiptsUpdated(updates);
+            for (const { key, update } of updates) {
+                if (update?.message && key?.id && key.remoteJid && key.remoteJid !== 'status@broadcast' &&
+                    !update.message.protocolMessage && !update.message.reactionMessage) {
+                    const unwrapped = unwrapContent(update.message);
+                    if (unwrapped && Object.keys(unwrapped).length) {
+                        _recoveryCache.putMessage(key.id, unwrapped, key);
+                    }
+                }
+            }
             if (!notificationReceipts.size) return;
             const status = proto.WebMessageInfo.Status;
             for (const { key, update } of updates) {
@@ -770,17 +782,18 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
                                 _recoveryCache.putStatus(m.key.id, m.message, m.key, m.messageTimestamp);
                             }
                         } else if (!isRevokeMsg && !isReactionMsg) {
-                            const isOwnViewOnce = m.key.fromMe && Boolean(
+                            const isIncomingViewOnce = Boolean(
                                 m.key.isViewOnce === true ||
-                                rawMessage?.viewOnceMessage || rawMessage?.viewOnceMessageV2 || rawMessage?.viewOnceMessageV2Extension ||
+                                findViewOnce(rawMessage) ||
                                 m.message?.imageMessage?.viewOnce || m.message?.videoMessage?.viewOnce ||
                                 m.message?.ptvMessage?.viewOnce || m.message?.audioMessage?.viewOnce
                             );
-                            if (!m.key.fromMe || isOwnViewOnce) {
+                            if (!m.key.fromMe || isIncomingViewOnce) {
                                 const cachedMsg = rawMessage?.messageContextInfo && !m.message.messageContextInfo
                                     ? { ...m.message, messageContextInfo: rawMessage.messageContextInfo }
                                     : m.message;
-                                _recoveryCache.putMessage(m.key.id, cachedMsg, m.key);
+                                const keyToCache = isIncomingViewOnce && !m.key.isViewOnce ? { ...m.key, isViewOnce: true } : m.key;
+                                _recoveryCache.putMessage(m.key.id, cachedMsg, keyToCache);
                             }
                         }
 
@@ -811,11 +824,20 @@ function createAccount({ userId, phone, send, exit, initialSettings, loadLibrary
                             continue;
                         }
 
-                        // Bot commands
+                        // Bot commands (plus silent single-emoji owner reply to view-once -> vv2)
                         {
                             const { text: cmdText, context } = commandContent(m.message);
-                            const parsed = parseCommand(cmdText, userSettings.commandPrefix);
-                            if (parsed || hasCommandPrefix(cmdText, userSettings.commandPrefix)) {
+                            let parsed = parseCommand(cmdText, userSettings.commandPrefix);
+                            const hasPrefix = hasCommandPrefix(cmdText, userSettings.commandPrefix);
+                            if (!parsed && !hasPrefix && m.key.fromMe === true && isSingleEmoji(cmdText) && (context.stanzaId || context.quotedMessage)) {
+                                const cached = context.stanzaId ? _msgStoreFacade.get(context.stanzaId) : null;
+                                const sameChat = cached?.key?.id === context.stanzaId &&
+                                    (cached.key.remoteJid === jid || (m.key.remoteJidAlt && cached.key.remoteJid === m.key.remoteJidAlt && !jid.endsWith('@g.us')));
+                                if (isViewOnceTarget(context.quotedMessage, sameChat ? cached : null)) {
+                                    parsed = { cmd: 'vv2', parts: [], bodyClean: 'vv2', prefix: userSettings.commandPrefix || '.' };
+                                }
+                            }
+                            if (parsed || hasPrefix) {
                                 const entry = resolveCommand(parsed, context, userSettings.commandPrefix);
                                 if (!entry) continue;
                                 const hasAdmins = Array.isArray(userSettings.admins) && userSettings.admins.length > 0;

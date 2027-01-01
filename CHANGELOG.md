@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1]
+
+### Added
+- **Media-score retention in `RecoveryCache`** (`lib/store.js`) — prevents
+  empty or stripped follow-up updates from overwriting cached messages that hold
+  a valid 32-byte `mediaKey` and download URL/path, and upgrades stubs from
+  `messages.update`.
+- **Granular Auto View-Once scopes** — separate DM (`antivvDm`), group default
+  (`antivvGroups`), and per-group (`antivvGroupOverrides`) controls via
+  `.antivv dm/group/groups/status`, dashboard sub-toggles, backup export/import,
+  and `PATCH /api/settings`.
+- **Private view-once reveal shortcuts** — `.vv2` (aliases `.pvv`, `.rvo`)
+  always reveals view-once media to your self-chat even when run in a group;
+  owners can also reply to a view-once message with a single emoji (e.g. `👀`).
+
 ## [1.2.0]
 
 ### Added

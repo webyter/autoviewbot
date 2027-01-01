@@ -71,6 +71,63 @@ async function t(name, fn) {
         assert.ok(res.applied >= 2);
     });
 
+    await t('recovery cache retains keyed media over stripped updates and upgrades stubs', async () => {
+        const { mediaPayloadScore, shouldRetainExisting } = require('../lib/store');
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'av-score-'));
+        const c = new RecoveryCache({ file: path.join(dir, 'r.json') });
+        const keyed = { viewOnceMessageV2: { message: { imageMessage: { mediaKey: Buffer.alloc(32, 1), directPath: '/v/t62/ok' } } } };
+        const stripped = { viewOnceMessageV2: { message: { imageMessage: { mediaKey: Buffer.alloc(0) } } } };
+        const thumbOnly = { imageMessage: { jpegThumbnail: Buffer.from('thumb') } };
+        assert.ok(mediaPayloadScore(keyed) > mediaPayloadScore(thumbOnly));
+        assert.ok(mediaPayloadScore(thumbOnly) > mediaPayloadScore(stripped));
+        assert.strictEqual(shouldRetainExisting(keyed, stripped), true);
+        assert.strictEqual(shouldRetainExisting(keyed, {}), true);
+        assert.strictEqual(shouldRetainExisting(stripped, keyed), false);
+
+        // Keyed entry must survive stripped and empty overwrites
+        c.putMessage('vo1', keyed, { id: 'vo1', remoteJid: '1@s.whatsapp.net' });
+        c.putMessage('vo1', stripped, { id: 'vo1', remoteJid: '1@s.whatsapp.net' });
+        c.putMessage('vo1', {}, { id: 'vo1', remoteJid: '1@s.whatsapp.net' });
+        assert.strictEqual(c.getMessage('vo1').message.viewOnceMessageV2.message.imageMessage.mediaKey.length, 32);
+
+        // Stripped stub must upgrade once a keyed copy arrives
+        c.putMessage('vo2', stripped, { id: 'vo2', remoteJid: '1@s.whatsapp.net' });
+        assert.strictEqual(c.getMessage('vo2').message.viewOnceMessageV2.message.imageMessage.mediaKey.length, 0);
+        c.putMessage('vo2', keyed, { id: 'vo2', remoteJid: '1@s.whatsapp.net' });
+        assert.strictEqual(c.getMessage('vo2').message.viewOnceMessageV2.message.imageMessage.mediaKey.length, 32);
+        c.close({ discard: true });
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    await t('backup export/import preserves antivv scopes and rejects invalid group overrides', () => {
+        const db = {
+            alice: {
+                antivv: true, antivvDm: false, antivvGroups: false,
+                antivvGroupOverrides: { '120363000123456@g.us': true },
+                password: 'HASH'
+            },
+            bob: {}
+        };
+        const exported = backup.exportUser(db, 'alice');
+        assert.strictEqual(exported.settings.antivvDm, false);
+        assert.strictEqual(exported.settings.antivvGroups, false);
+        assert.deepStrictEqual(exported.settings.antivvGroupOverrides, { '120363000123456@g.us': true });
+        assert.strictEqual('password' in exported.settings, false);
+
+        backup.importUser(db, 'bob', exported);
+        assert.strictEqual(db.bob.antivvDm, false);
+        assert.strictEqual(db.bob.antivvGroups, false);
+        assert.deepStrictEqual(db.bob.antivvGroupOverrides, { '120363000123456@g.us': true });
+        assert.notStrictEqual(db.bob.antivvGroupOverrides, exported.settings.antivvGroupOverrides);
+
+        assert.throws(() => backup.importUser(db, 'bob', {
+            settings: { antivvGroupOverrides: { 'not-a-group': true } }
+        }), /Invalid setting: antivvGroupOverrides/);
+        assert.throws(() => backup.importUser(db, 'bob', {
+            settings: { antivvGroupOverrides: { '120363000123456@g.us': 'yes' } }
+        }), /Invalid setting: antivvGroupOverrides/);
+    });
+
     await t('commands engine handles .anticall and .emojis', async () => {
         const makeHandleOwnerCommand = require('../commands');
         const userSettings = {
