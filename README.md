@@ -55,5 +55,5 @@ Send `.menu` or `.help <command>` in WhatsApp for full usage.
 
 ## Docs & License
 
-- [Production Guide](docs/PRODUCTION.md) · [Operations Guide](docs/OPERATIONS.md) · [Changelog](CHANGELOG.md)
+- [Production Guide](docs/PRODUCTION.md) · [Operations Guide](docs/OPERATIONS.md)
 - Licensed under [Apache-2.0](LICENSE).
