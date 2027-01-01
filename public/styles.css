@@ -154,7 +154,7 @@ body {
   transition: background-color 0.2s ease, color 0.2s ease;
 }
 
-button, input, textarea, select, a, .button, .switch, .switch-track, .persona-pill, .header-link, .modal-close {
+button, input, textarea, select, a, .button, .switch, .switch-track, .persona-pill, .scope-pill, .header-link, .modal-close {
   touch-action: manipulation;
 }
 ::selection { background: var(--accent-soft-hover); color: var(--text-strong); }
@@ -737,6 +737,54 @@ input[type="file"]::file-selector-button {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent-text);
+}
+
+/* Nested Scope Pills (Anti-ViewOnce DMs / Groups) */
+.scope-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.scope-bar-disabled { opacity: 0.52; }
+.scope-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.scope-pill:hover:not(.is-disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-strong);
+}
+.scope-pill:has(input:checked) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+.scope-pill input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.scope-pill.is-disabled,
+.scope-pill.is-disabled input { cursor: not-allowed; }
+.scope-note {
+  color: var(--muted-soft);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 /* ── Connection Card ─────────────────────────────────────────────────────── */

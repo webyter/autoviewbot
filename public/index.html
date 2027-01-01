@@ -8,9 +8,9 @@
   <link rel="icon" type="image/svg+xml" href="/brand.svg">
   <title>Autoviewer — WhatsApp Workspace</title>
   <script src="/theme.js?v=1"></script>
-  <link rel="stylesheet" href="/styles.css?v=12">
-  <script src="/session-api.js?v=5" defer></script>
-  <script src="/app.js?v=12" defer></script>
+  <link rel="stylesheet" href="/styles.css?v=13">
+  <script src="/session-api.js?v=6" defer></script>
+  <script src="/app.js?v=13" defer></script>
   <script src="/password-toggle.js?v=1" defer></script>
   <script src="/no-zoom.js?v=2" defer></script>
 </head>
@@ -197,13 +197,13 @@
         <p class="block-intro">Manage message recovery and incoming calls.</p>
         <div class="rows">
           <div class="row">
-            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/></svg></span>
-            <span class="row-text"><span class="row-label">Anti-Delete (Messages)</span><span class="row-hint">Recover deleted messages and media (photos, videos, audio, voice) to your DM</span></span>
+            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/><path d="M9 10h6M9 14h4"/></svg></span>
+            <span class="row-text"><span class="row-label">Deleted Messages</span><span class="row-hint">Recover deleted chat messages and media to your DM</span></span>
             <label class="switch"><input id="recoveryMessages" type="checkbox"><span class="switch-track"></span><span class="sr-only">Recover deleted messages</span></label>
           </div>
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/><path d="m9 12 2 2 4-4"/></svg></span>
-            <span class="row-text"><span class="row-label">Anti-Delete (Status)</span><span class="row-hint">Recover deleted statuses and status media to your DM</span></span>
+            <span class="row-text"><span class="row-label">Deleted Statuses</span><span class="row-hint">Recover deleted statuses and status media to your DM</span></span>
             <label class="switch"><input id="recoveryStatuses" type="checkbox"><span class="switch-track"></span><span class="sr-only">Recover deleted statuses</span></label>
           </div>
           <div class="row">
@@ -211,20 +211,18 @@
             <span class="row-text"><span class="row-label">Anti-Edit</span><span class="row-hint">Send original and edited text to your DM when incoming messages are edited</span></span>
             <label class="switch"><input id="antiEdit" type="checkbox" checked><span class="switch-track"></span><span class="sr-only">Anti-edit</span></label>
           </div>
-          <div class="row">
+          <div class="row row-stack">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></span>
-            <span class="row-text"><span class="row-label">Anti-ViewOnce</span><span class="row-hint">Forward view-once photos, videos and voice notes to your own chat</span></span>
+            <span class="row-text">
+              <span class="row-label">Anti-ViewOnce</span>
+              <span class="row-hint">Auto-reveal incoming view-once photos, videos, and voice notes to your DM</span>
+              <span id="antivv-scopes" class="scope-bar" role="group" aria-label="Anti-ViewOnce scopes">
+                <label class="scope-pill"><input id="antiViewOnceDm" type="checkbox" checked><span>DMs</span></label>
+                <label class="scope-pill"><input id="antiViewOnceGroups" type="checkbox" checked><span>Groups</span></label>
+                <span class="scope-note">Per-group overrides via <code>.antivv group</code></span>
+              </span>
+            </span>
             <label class="switch"><input id="antiViewOnce" type="checkbox" checked><span class="switch-track"></span><span class="sr-only">Anti-view-once</span></label>
-          </div>
-          <div class="row">
-            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg></span>
-            <span class="row-text"><span class="row-label">Anti-ViewOnce (DMs)</span><span class="row-hint">Auto-reveal incoming view-once media in private chats</span></span>
-            <label class="switch"><input id="antiViewOnceDm" type="checkbox" checked><span class="switch-track"></span><span class="sr-only">Anti-view-once in DMs</span></label>
-          </div>
-          <div class="row">
-            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
-            <span class="row-text"><span class="row-label">Anti-ViewOnce (Groups)</span><span class="row-hint">Auto-reveal incoming view-once media in groups (per-group overrides via .antivv group)</span></span>
-            <label class="switch"><input id="antiViewOnceGroups" type="checkbox" checked><span class="switch-track"></span><span class="sr-only">Anti-view-once in groups</span></label>
           </div>
           <div class="row">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 11.72 11.72 0 0 0 3.68.59 2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A19 19 0 0 1 2 3a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2 11.72 11.72 0 0 0 .59 3.68 2 2 0 0 1-.45 2.11L7.87 10.06"/><line x1="2" y1="2" x2="22" y2="22"/></svg></span>
@@ -249,7 +247,7 @@
             <label class="switch"><input id="voiceNotes" type="checkbox"><span class="switch-track"></span><span class="sr-only">Voice notes</span></label>
           </div>
           <div class="row">
-            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg></span>
+            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></span>
             <span class="row-text"><span class="row-label">Voice Replies</span><span class="row-hint">Send short spoken replies to voice notes. Fall back to text if unavailable.</span></span>
             <label class="switch"><input id="voiceReplies" type="checkbox"><span class="switch-track"></span><span class="sr-only">Voice Replies</span></label>
           </div>
@@ -259,7 +257,7 @@
             <label class="switch"><input id="imageAI" type="checkbox"><span class="switch-track"></span><span class="sr-only">Photo Analysis</span></label>
           </div>
           <div class="row">
-            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></span>
+            <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="14 5"/><path d="m9 12 2 2 4-4"/></svg></span>
             <span class="row-text"><span class="row-label">Auto View Status</span><span class="row-hint">Automatically mark new statuses as seen</span></span>
             <label class="switch"><input id="autoStatusView" type="checkbox"><span class="switch-track"></span><span class="sr-only">Auto view status</span></label>
           </div>
@@ -285,7 +283,7 @@
           <div id="statusReactionRow" class="row row-stack">
             <span class="row-icon"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01"/></svg></span>
             <span class="row-text">
-              <label class="row-label" for="statusReactionEmojis">Status Reaction Emojis</label>
+              <label class="row-label" for="statusReactionEmojis">Reaction Emojis</label>
               <input id="statusReactionEmojis" aria-describedby="reaction-error" class="text-input" type="text" placeholder="💚, 💙, 🖤, 🤍, 🩶" maxlength="338">
               <span id="reaction-error" class="field-error" role="alert" hidden></span>
               <span class="row-hint">Choose up to 10 emojis, separated with commas. Leave blank for 💚.</span>

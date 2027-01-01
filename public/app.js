@@ -428,11 +428,12 @@ const permissionControls = {
 };
 function updateAntiVVControls() {
   const on = $('antiViewOnce').checked && !connection.blockedFeatures?.includes('antivv');
+  $('antivv-scopes')?.classList.toggle('scope-bar-disabled', !on);
   for (const id of ['antiViewOnceDm', 'antiViewOnceGroups']) {
     const el = $(id);
     if (!el) continue;
     el.disabled = !on;
-    el.closest('.row')?.classList.toggle('row-disabled', !on);
+    el.closest('.scope-pill')?.classList.toggle('is-disabled', !on);
   }
 }
 function applyPermissions() {
